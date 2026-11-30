@@ -152,12 +152,13 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
 
 fn opt_id(args: &Value, key: &str) -> Result<Option<u64>> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => s.trim().parse().map(Some).map_err(|_| anyhow!("{key} must be a numeric id")),
-        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| anyhow!("{key} must be a numeric id")),
-        Some(_) => bail!("{key} must be a numeric id"),
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok().filter(|&id| id != 0).map(Some),
+        Some(Value::Number(n)) => n.as_u64().filter(|&id| id != 0).map(Some),
+        Some(_) => None,
     }
+    .ok_or_else(|| anyhow!("{key} must be a non-zero numeric id"))
 }
 
 fn req_id(args: &Value, key: &str) -> Result<u64> {
@@ -546,6 +547,9 @@ mod dispatch_tests {
         assert!(err(&run(&mut a, &mut t, "fly", "{}").await).contains("unknown tool"));
         assert!(err(&run(&mut a, &mut t, "add_reaction", "{not json").await).contains("invalid arguments"));
         assert!(err(&run(&mut a, &mut t, "add_reaction", "").await).contains("channel_id"));
+        // id 0 would panic in serenity's Id::new
+        let zero = r#"{"channel_id":"10","message_id":0,"emoji":"x"}"#;
+        assert!(err(&run(&mut a, &mut t, "add_reaction", zero).await).contains("message_id"));
         assert!(err(&run(&mut a, &mut t, "send_message", "[1,2]").await).contains("invalid arguments"));
         // update_notes only exists in reflection
         assert!(err(&run(&mut a, &mut t, "update_notes", r#"{"text":"x"}"#).await).contains("unknown tool"));

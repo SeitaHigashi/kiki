@@ -51,3 +51,75 @@ pub trait Llm: Send + Sync {
     /// One `/chat/completions` round; returns the assistant message.
     async fn chat(&self, messages: &[Message], tools: &[Value]) -> Result<Message>;
 }
+
+/// `/chat/completions` on an OpenAI-compatible server (llama-swap / llama.cpp).
+pub struct OpenAiLlm {
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+}
+
+impl OpenAiLlm {
+    pub fn new(base_url: &str, model: &str) -> Result<Self> {
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
+        Ok(Self { client, base_url: base_url.trim_end_matches('/').into(), model: model.into() })
+    }
+
+    fn body(&self, messages: &[Message], tools: &[Value]) -> Value {
+        serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "reasoning_effort": "none",
+        })
+    }
+}
+
+#[async_trait]
+impl Llm for OpenAiLlm {
+    async fn chat(&self, messages: &[Message], tools: &[Value]) -> Result<Message> {
+        #[derive(Deserialize)]
+        struct Choice {
+            message: Message,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            choices: Vec<Choice>,
+        }
+        let resp = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(&self.body(messages, tools))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("LLM returned HTTP {status}: {text}");
+        }
+        let r: Resp = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("bad LLM response ({e}): {text}"))?;
+        r.choices.into_iter().next().map(|c| c.message).ok_or_else(|| anyhow::anyhow!("LLM returned no choices"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_disables_reasoning_and_parses_tool_calls() {
+        let llm = OpenAiLlm::new("http://x/v1/", "m").unwrap();
+        let body = llm.body(&[Message::new("user", "hi")], &[]);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["model"], "m");
+        assert_eq!(llm.base_url, "http://x/v1");
+
+        // shape returned by llama.cpp: content null, arguments as a JSON string
+        let m: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+                "function":{"name":"add_reaction","arguments":"{\"emoji\":\"🎉\"}"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.tool_calls.unwrap()[0].function.arguments, r#"{"emoji":"🎉"}"#);
+    }
+}

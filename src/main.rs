@@ -4,6 +4,318 @@ mod split;
 mod store;
 mod timing;
 
-fn main() {
-    println!("discord-agent");
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context as _, Result};
+use async_trait::async_trait;
+use serde::Deserialize;
+use serenity::all::{
+    ChannelId, Client, Context, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
+    Message as DcMessage, MessageId, Reaction, ReactionType, Ready, TypingStartEvent, UserId,
+};
+use tokio::sync::Notify;
+
+use agent::{Agent, DiscordOut, Embed};
+use llm::{Llm, OpenAiLlm};
+use store::{Msg, Store};
+use timing::Debouncer;
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+fn llm_from_env() -> Result<OpenAiLlm> {
+    OpenAiLlm::new(
+        &env_or("LLM_BASE_URL", "http://127.0.0.1:8888/v1"),
+        &env_or("LLM_MODEL", "ternary-bonsai-2.5-27b"),
+    )
+}
+
+fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
+    Msg {
+        id: m.id.get(),
+        channel_id: m.channel_id.get(),
+        author_id: m.author.id.get(),
+        author: m.author.display_name().to_string(),
+        content: m.content.clone(),
+        reply_to: m.message_reference.as_ref().and_then(|r| r.message_id).map(|id| id.get()),
+        created_at: m.timestamp.unix_timestamp() * 1000,
+        mentions_me: m.guild_id.is_none() || (bot_id != 0 && m.mentions_user_id(UserId::new(bot_id))),
+    }
+}
+
+/// Observe-only gateway handler: writes events to the store and wakes the tick loop.
+struct Handler {
+    store: Arc<Mutex<Store>>,
+    debouncer: Arc<Mutex<Debouncer>>,
+    notify: Arc<Notify>,
+    allowed: Vec<u64>,
+    bot_id: AtomicU64,
+}
+
+#[async_trait]
+impl EventHandler for Handler {
+    async fn ready(&self, _ctx: Context, ready: Ready) {
+        self.bot_id.store(ready.user.id.get(), Ordering::Relaxed);
+        tracing::info!(user = %ready.user.name, "connected to Discord");
+    }
+
+    async fn message(&self, _ctx: Context, m: DcMessage) {
+        if m.author.bot || !self.allowed.contains(&m.channel_id.get()) {
+            return;
+        }
+        let msg = to_msg(&m, self.bot_id.load(Ordering::Relaxed));
+        if let Err(e) = self.store.lock().unwrap().insert_message(&msg) {
+            tracing::error!(error = %e, "storing message failed");
+            return;
+        }
+        self.debouncer.lock().unwrap().on_message(Instant::now(), msg.mentions_me);
+        self.notify.notify_one();
+    }
+
+    async fn reaction_add(&self, _ctx: Context, r: Reaction) {
+        let user = r.user_id.map_or(0, |u| u.get());
+        if !self.allowed.contains(&r.channel_id.get()) || user == self.bot_id.load(Ordering::Relaxed) {
+            return;
+        }
+        let emoji = match &r.emoji {
+            ReactionType::Unicode(s) => s.clone(),
+            other => other.as_data(),
+        };
+        if let Err(e) = self.store.lock().unwrap().add_reaction(r.message_id.get(), &emoji, user) {
+            tracing::error!(error = %e, "storing reaction failed");
+        }
+    }
+
+    async fn typing_start(&self, _ctx: Context, ev: TypingStartEvent) {
+        if self.allowed.contains(&ev.channel_id.get()) && ev.user_id.get() != self.bot_id.load(Ordering::Relaxed) {
+            self.debouncer.lock().unwrap().on_typing(Instant::now());
+            self.notify.notify_one();
+        }
+    }
+}
+
+struct SerenityOut {
+    http: Arc<Http>,
+}
+
+#[async_trait]
+impl DiscordOut for SerenityOut {
+    async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64> {
+        let mut b = CreateMessage::new();
+        if !content.is_empty() {
+            b = b.content(content);
+        }
+        if let Some(r) = reply_to {
+            b = b.reference_message((ChannelId::new(channel), MessageId::new(r)));
+        }
+        if let Some(e) = embed {
+            let mut ce = CreateEmbed::new();
+            if let Some(t) = &e.title {
+                ce = ce.title(t);
+            }
+            if let Some(d) = &e.description {
+                ce = ce.description(d);
+            }
+            if let Some(c) = e.color {
+                ce = ce.color(c);
+            }
+            b = b.embed(ce);
+        }
+        Ok(ChannelId::new(channel).send_message(&self.http, b).await?.id.get())
+    }
+
+    async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()> {
+        // custom emoji arrive as `name:id`; serenity parses the `<:name:id>` form
+        let parsed = if emoji.contains(':') && !emoji.starts_with('<') {
+            ReactionType::try_from(format!("<:{emoji}>"))
+        } else {
+            ReactionType::try_from(emoji)
+        };
+        let rt = parsed.map_err(|_| anyhow!("invalid emoji: {emoji}"))?;
+        self.http.create_reaction(ChannelId::new(channel), MessageId::new(message), &rt).await?;
+        Ok(())
+    }
+
+    async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
+        let mut q = GetMessages::new().limit(limit);
+        if let Some(b) = before {
+            q = q.before(MessageId::new(b));
+        }
+        let mut msgs: Vec<Msg> =
+            ChannelId::new(channel).messages(&self.http, q).await?.iter().map(|m| to_msg(m, 0)).collect();
+        msgs.reverse(); // Discord returns newest first
+        Ok(msgs)
+    }
+}
+
+/// Self-paced tick loop: runs a tick when the debounce window closes or the model's
+/// `sleep` wake time arrives, and a reflection when one is due.
+async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc<Mutex<Debouncer>>, notify: Arc<Notify>) {
+    // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
+    const IDLE: Duration = Duration::from_secs(600);
+    loop {
+        let (now, now_ms) = (Instant::now(), unix_ms());
+        let (wake_at, unread) = {
+            let s = agent.store.lock().unwrap();
+            let wake = s.get_kv("next_wake_at").ok().flatten().and_then(|v| v.parse::<i64>().ok());
+            (wake, s.unread_count(None).unwrap_or(0))
+        };
+        let wake_due = wake_at.is_some_and(|w| now_ms >= w);
+        let debounce_due = debouncer.lock().unwrap().due(now);
+
+        if wake_due || debounce_due {
+            debouncer.lock().unwrap().reset();
+            if wake_due {
+                let _ = agent.store.lock().unwrap().set_kv("next_wake_at", "");
+            }
+            // messages that arrived mid-tick may already have been read by that tick
+            if unread > 0 || wake_due {
+                match agent.tick(now, now_ms).await {
+                    Ok(o) => tracing::info!(end = ?o.end, calls = o.calls.len(), "tick finished"),
+                    Err(e) => tracing::error!(error = %e, "tick failed"),
+                }
+            }
+            continue;
+        }
+        if agent.should_reflect(now_ms).unwrap_or(false) {
+            match agent.reflect(now, now_ms).await {
+                Ok(o) => tracing::info!(end = ?o.end, "reflection finished"),
+                Err(e) => tracing::error!(error = %e, "reflection failed"),
+            }
+            continue;
+        }
+
+        let mut next = now + IDLE;
+        if let Some(d) = debouncer.lock().unwrap().deadline() {
+            next = next.min(d);
+        }
+        if let Some(w) = wake_at {
+            next = next.min(now + Duration::from_millis((w - now_ms).max(0) as u64));
+        }
+        tokio::select! {
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep_until(next.into()) => {}
+        }
+    }
+}
+
+async fn run_bot() -> Result<()> {
+    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN is not set")?;
+    let allowed: Vec<u64> = env_or("ALLOWED_CHANNELS", "")
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse().with_context(|| format!("bad channel id in ALLOWED_CHANNELS: {s}")))
+        .collect::<Result<_>>()?;
+    if allowed.is_empty() {
+        bail!("ALLOWED_CHANNELS is empty");
+    }
+    let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "discord-agent.db"))?));
+    let debouncer = Arc::new(Mutex::new(Debouncer::default()));
+    let notify = Arc::new(Notify::new());
+
+    let handler = Handler {
+        store: store.clone(),
+        debouncer: debouncer.clone(),
+        notify: notify.clone(),
+        allowed: allowed.clone(),
+        bot_id: AtomicU64::new(0),
+    };
+    let intents = GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::MESSAGE_CONTENT
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::GUILD_MESSAGE_REACTIONS
+        | GatewayIntents::GUILD_MESSAGE_TYPING;
+    let mut client = Client::builder(&token, intents).event_handler(handler).await?;
+    let out = SerenityOut { http: client.http.clone() };
+    let agent = Agent::new(llm_from_env()?, out, store, allowed);
+    tokio::spawn(run_ticks(agent, debouncer, notify));
+    client.start().await?;
+    Ok(())
+}
+
+/// Dry-run fixture: messages seeded into an in-memory DB before one real-LLM tick.
+#[derive(Deserialize)]
+struct Fixture {
+    channel_id: u64,
+    messages: Vec<FixtureMsg>,
+}
+
+#[derive(Deserialize)]
+struct FixtureMsg {
+    id: u64,
+    author_id: u64,
+    author: String,
+    content: String,
+    #[serde(default)]
+    mentions_me: bool,
+    /// seconds after the first message
+    #[serde(default)]
+    at_s: i64,
+}
+
+/// Logs instead of talking to Discord.
+#[derive(Default)]
+struct LogOut {
+    next_id: AtomicU64,
+}
+
+#[async_trait]
+impl DiscordOut for LogOut {
+    async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64> {
+        tracing::info!(channel, ?reply_to, ?embed, content, "[dry-run] send_message");
+        Ok(9_000 + self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+    async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()> {
+        tracing::info!(channel, message, emoji, "[dry-run] add_reaction");
+        Ok(())
+    }
+    async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
+        tracing::info!(channel, ?before, limit, "[dry-run] read_history (empty)");
+        Ok(vec![])
+    }
+}
+
+async fn dry_run(path: &str) -> Result<()> {
+    let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
+    let store = Store::open(":memory:")?;
+    let now_ms = unix_ms();
+    let base = now_ms - 120_000;
+    for m in &fx.messages {
+        store.insert_message(&Msg {
+            id: m.id,
+            channel_id: fx.channel_id,
+            author_id: m.author_id,
+            author: m.author.clone(),
+            content: m.content.clone(),
+            reply_to: None,
+            created_at: base + m.at_s * 1000,
+            mentions_me: m.mentions_me,
+        })?;
+    }
+    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), Arc::new(Mutex::new(store)), vec![fx.channel_id]);
+    let started = Instant::now();
+    let o = agent.tick(Instant::now(), now_ms).await?;
+    println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
+    for (name, args) in &o.calls {
+        println!("{name} {args}");
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().init();
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--dry-run") => dry_run(args.get(2).context("usage: discord-agent --dry-run <fixture.json>")?).await,
+        None => run_bot().await,
+        Some(other) => bail!("unknown argument {other}; usage: discord-agent [--dry-run <fixture.json>]"),
+    }
 }

@@ -1,0 +1,8 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 9, "author": "carol", "at_s": 0, "content": "ちょっと質問なんですが"},
+    {"id": 2, "author_id": 9, "author": "carol", "at_s": 8, "content": "Pythonでリストの重複を消したくて"},
+    {"id": 3, "author_id": 9, "author": "carol", "at_s": 15, "content": "順番は保ったままにしたいです。どう書けばいいですか？"}
+  ]
+}

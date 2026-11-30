@@ -1,0 +1,8 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "content": "今日の昼なに食べた？"},
+    {"id": 2, "author_id": 8, "author": "bob", "at_s": 20, "content": "ラーメン。駅前の新しいとこ"},
+    {"id": 3, "author_id": 7, "author": "alice", "at_s": 40, "content": "いいなー、今度一緒に行こう"}
+  ]
+}

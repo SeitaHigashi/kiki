@@ -1,0 +1,7 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 8, "author": "bob", "at_s": 0,
+     "content": "本番デプロイ成功しました！やっと出せた🎉"}
+  ]
+}
