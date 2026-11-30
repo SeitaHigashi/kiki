@@ -164,6 +164,14 @@ impl Store {
         rows.collect()
     }
 
+    pub fn record_bot_message(&self, id: u64, channel_id: u64, content: &str, created_at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO bot_messages (id, channel_id, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id as i64, channel_id as i64, content, created_at],
+        )?;
+        Ok(())
+    }
+
     pub fn get_kv(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))

@@ -1,3 +1,5 @@
+mod agent;
+mod llm;
 mod split;
 mod store;
 mod timing;

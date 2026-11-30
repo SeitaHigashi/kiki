@@ -15,15 +15,19 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
     let mut fence: Option<String> = None;
 
     for line in text.split('\n') {
-        let opener_len = fence.as_deref().map_or(0, |f| len(f) + 1);
-        let piece_max = max.saturating_sub(len(CLOSE) + opener_len).max(1);
+        let is_fence = line.trim_start().starts_with("```");
+        let overhead = match &fence {
+            Some(f) => len(CLOSE) + len(f) + 1,
+            None if is_fence => len(CLOSE),
+            None => 0,
+        };
+        let piece_max = max.saturating_sub(overhead).max(1);
         let chars: Vec<char> = line.chars().collect();
         let pieces: Vec<String> = if chars.is_empty() {
             vec![String::new()]
         } else {
             chars.chunks(piece_max).map(|c| c.iter().collect()).collect()
         };
-        let is_fence = line.trim_start().starts_with("```");
         let open_after = if is_fence { fence.is_none() } else { fence.is_some() };
 
         for (i, piece) in pieces.iter().enumerate() {
@@ -111,6 +115,12 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert!(chunks.iter().all(|c| clen(c) <= 2000));
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn plain_long_line_uses_the_full_limit() {
+        let chunks = split_message(&"x".repeat(2500), 2000);
+        assert_eq!(chunks.iter().map(|c| c.len()).collect::<Vec<_>>(), vec![2000, 500]);
     }
 
     #[test]

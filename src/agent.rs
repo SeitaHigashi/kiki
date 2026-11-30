@@ -1,0 +1,540 @@
+//! Tools, dispatch and the per-tick agent loop.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[cfg(test)]
+use crate::llm::FunctionCall;
+use crate::llm::{Llm, Message, ToolCall};
+use crate::split::split_message;
+use crate::store::{group_bursts, Msg, Store};
+use crate::timing::RateLimiter;
+
+const DISCORD_MAX_CHARS: usize = 2000;
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Embed {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub color: Option<u32>,
+}
+
+/// Outgoing side of Discord; serenity in production, `FakeDiscord` in tests.
+#[async_trait]
+pub trait DiscordOut: Send + Sync {
+    /// Returns the id of the sent message.
+    async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64>;
+    async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()>;
+    async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Tick,
+    Reflection,
+}
+
+/// State of one tick / reflection run. Nothing here survives the run.
+pub struct Turn {
+    pub mode: Mode,
+    pub now: Instant,
+    pub now_ms: i64,
+    pub ended: bool,
+    /// (tool name, raw arguments) in call order, for logs and the dry run.
+    pub calls: Vec<(String, String)>,
+    stale_refused: HashSet<u64>,
+}
+
+impl Turn {
+    pub fn new(mode: Mode, now: Instant, now_ms: i64) -> Self {
+        Self { mode, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new() }
+    }
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        }
+    })
+}
+
+pub fn tool_schemas(mode: Mode) -> Vec<Value> {
+    let id = |d: &str| json!({"type": "string", "description": d});
+    match mode {
+        Mode::Tick => vec![
+            tool(
+                "read_chat",
+                "Read unread messages (and mark them read). Consecutive posts by one author are grouped into one block.",
+                json!({"channel_id": id("optional channel filter"), "limit": {"type": "integer"}}),
+                &[],
+            ),
+            tool(
+                "read_history",
+                "Fetch older messages of a channel from Discord for more context.",
+                json!({"channel_id": id("channel id"), "before_id": id("optional message id"), "limit": {"type": "integer"}}),
+                &["channel_id"],
+            ),
+            tool(
+                "send_message",
+                "Post a message (markdown, ``` code blocks). Optionally reply to a message and attach an embed.",
+                json!({
+                    "channel_id": id("channel id"),
+                    "content": {"type": "string"},
+                    "reply_to": id("optional message id to reply to"),
+                    "embed": {"type": "object", "properties": {
+                        "title": {"type": "string"}, "description": {"type": "string"}, "color": {"type": "integer"}}},
+                }),
+                &["channel_id", "content"],
+            ),
+            tool(
+                "add_reaction",
+                "React to a message with a Unicode emoji or a custom emoji name:id.",
+                json!({"channel_id": id("channel id"), "message_id": id("message id"), "emoji": {"type": "string"}}),
+                &["channel_id", "message_id", "emoji"],
+            ),
+            tool(
+                "ignore",
+                "Deliberately do nothing this turn. Ends the turn.",
+                json!({"reason": {"type": "string"}}),
+                &["reason"],
+            ),
+            tool(
+                "sleep",
+                "Wake up again after this many seconds even if nobody posts.",
+                json!({"seconds": {"type": "integer"}}),
+                &["seconds"],
+            ),
+            tool("done", "End the turn.", json!({}), &[]),
+        ],
+        Mode::Reflection => vec![
+            tool(
+                "update_notes",
+                "Replace your learned guidelines with this text.",
+                json!({"text": {"type": "string"}}),
+                &["text"],
+            ),
+            tool("done", "End without changing the notes.", json!({}), &[]),
+        ],
+    }
+}
+
+fn opt_id(args: &Value, key: &str) -> Result<Option<u64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s.trim().parse().map(Some).map_err(|_| anyhow!("{key} must be a numeric id")),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| anyhow!("{key} must be a numeric id")),
+        Some(_) => bail!("{key} must be a numeric id"),
+    }
+}
+
+fn req_id(args: &Value, key: &str) -> Result<u64> {
+    opt_id(args, key)?.ok_or_else(|| anyhow!("missing {key}"))
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing {key}"))
+}
+
+fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
+    let mut v = json!({"id": m.id.to_string(), "content": m.content});
+    if let Some(r) = m.reply_to {
+        v["reply_to"] = r.to_string().into();
+    }
+    if m.mentions_me {
+        v["mentions_me"] = true.into();
+    }
+    if !reactions.is_empty() {
+        v["reactions"] = reactions.iter().map(|(e, n)| format!("{e}x{n}")).collect::<Vec<_>>().into();
+    }
+    v
+}
+
+pub struct Agent<L, D> {
+    pub llm: L,
+    pub discord: D,
+    pub store: Arc<Mutex<Store>>,
+    pub allowed: Vec<u64>,
+    pub max_steps: usize,
+    limiter: RateLimiter,
+}
+
+impl<L: Llm, D: DiscordOut> Agent<L, D> {
+    pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
+        Self { llm, discord, store, allowed, max_steps: 8, limiter: RateLimiter::default() }
+    }
+
+    fn db<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Result<T> {
+        Ok(f(&self.store.lock().expect("store mutex poisoned"))?)
+    }
+
+    fn check_channel(&self, ch: u64) -> Result<()> {
+        if !self.allowed.contains(&ch) {
+            bail!("channel {ch} is not allowed");
+        }
+        Ok(())
+    }
+
+    /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
+    pub async fn dispatch(&mut self, t: &mut Turn, name: &str, raw_args: &str) -> String {
+        t.calls.push((name.to_string(), raw_args.to_string()));
+        let mut v = match self.run_tool(t, name, raw_args).await {
+            Ok(v) => v,
+            Err(e) => json!({"error": e.to_string()}),
+        };
+        let unread = self.db(|s| s.unread_count(None)).unwrap_or(0);
+        if unread > 0 {
+            v["new_unread"] = unread.into();
+        }
+        v.to_string()
+    }
+
+    async fn run_tool(&mut self, t: &mut Turn, name: &str, raw: &str) -> Result<Value> {
+        if !tool_schemas(t.mode).iter().any(|s| s["function"]["name"] == name) {
+            bail!("unknown tool: {name}");
+        }
+        let args: Value = if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(raw).map_err(|e| anyhow!("invalid arguments JSON: {e}"))?
+        };
+        if !args.is_object() {
+            bail!("invalid arguments: expected a JSON object");
+        }
+
+        match name {
+            "read_chat" => {
+                let ch = opt_id(&args, "channel_id")?;
+                let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+                let blocks = self.db(|s| {
+                    let msgs = s.unread(ch, limit)?;
+                    s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
+                    let mut out = Vec::new();
+                    for b in group_bursts(msgs) {
+                        let mut ms = Vec::new();
+                        for m in &b.messages {
+                            ms.push(msg_json(m, &s.reactions(m.id)?));
+                        }
+                        out.push(json!({"channel_id": b.channel_id.to_string(), "author": b.author, "messages": ms}));
+                    }
+                    Ok(out)
+                })?;
+                t.stale_refused.clear();
+                Ok(json!({"blocks": blocks}))
+            }
+            "read_history" => {
+                let ch = req_id(&args, "channel_id")?;
+                self.check_channel(ch)?;
+                let before = opt_id(&args, "before_id")?;
+                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u8;
+                let msgs = self.discord.history(ch, before, limit).await?;
+                let msgs: Vec<Value> = msgs
+                    .iter()
+                    .map(|m| {
+                        let mut v = msg_json(m, &[]);
+                        v["author"] = m.author.clone().into();
+                        v
+                    })
+                    .collect();
+                Ok(json!({"messages": msgs}))
+            }
+            "send_message" => {
+                let ch = req_id(&args, "channel_id")?;
+                self.check_channel(ch)?;
+                let content = args["content"].as_str().unwrap_or("");
+                let reply_to = opt_id(&args, "reply_to")?;
+                let embed: Option<Embed> = match args.get("embed") {
+                    None | Some(Value::Null) => None,
+                    Some(e) => Some(serde_json::from_value(e.clone()).map_err(|e| anyhow!("invalid embed: {e}"))?),
+                };
+                if content.trim().is_empty() && embed.is_none() {
+                    bail!("content is empty");
+                }
+                if self.db(|s| s.unread_count(Some(ch)))? > 0 && t.stale_refused.insert(ch) {
+                    bail!("stale: new messages arrived, call read_chat first");
+                }
+                let mut chunks = split_message(content, DISCORD_MAX_CHARS);
+                if chunks.is_empty() {
+                    chunks.push(String::new());
+                }
+                let last = chunks.len() - 1;
+                let mut ids = Vec::new();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    if !self.limiter.try_acquire(ch, t.now) {
+                        return Ok(json!({
+                            "error": "rate limited: at most 3 messages per channel per 60s",
+                            "sent_message_ids": ids,
+                        }));
+                    }
+                    let reply = if i == 0 { reply_to } else { None };
+                    let emb = if i == last { embed.as_ref() } else { None };
+                    let id = self.discord.send(ch, chunk, reply, emb).await?;
+                    self.db(|s| s.record_bot_message(id, ch, chunk, t.now_ms))?;
+                    ids.push(id.to_string());
+                }
+                Ok(json!({"ok": true, "message_ids": ids}))
+            }
+            "add_reaction" => {
+                let ch = req_id(&args, "channel_id")?;
+                self.check_channel(ch)?;
+                let message = req_id(&args, "message_id")?;
+                let emoji = req_str(&args, "emoji")?;
+                self.discord.react(ch, message, emoji).await?;
+                Ok(json!({"ok": true}))
+            }
+            "ignore" => {
+                tracing::info!(reason = args["reason"].as_str().unwrap_or(""), "model chose to ignore");
+                t.ended = true;
+                Ok(json!({"ok": true}))
+            }
+            "sleep" => {
+                let secs = args["seconds"].as_f64().ok_or_else(|| anyhow!("missing seconds"))?.clamp(10.0, 86_400.0) as i64;
+                self.db(|s| s.set_kv("next_wake_at", &(t.now_ms + secs * 1000).to_string()))?;
+                Ok(json!({"ok": true, "wake_in_seconds": secs}))
+            }
+            "update_notes" => {
+                let text = req_str(&args, "text")?;
+                self.db(|s| s.set_kv("notes", text))?;
+                Ok(json!({"ok": true}))
+            }
+            "done" => {
+                t.ended = true;
+                Ok(json!({"ok": true}))
+            }
+            _ => unreachable!("every schema name is matched above"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Replays canned assistant replies and records every request it received.
+    #[derive(Default)]
+    pub struct ScriptedLlm {
+        pub replies: Mutex<VecDeque<Message>>,
+        pub requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl ScriptedLlm {
+        pub fn new(replies: Vec<Message>) -> Self {
+            Self { replies: Mutex::new(replies.into()), ..Default::default() }
+        }
+    }
+
+    #[async_trait]
+    impl Llm for ScriptedLlm {
+        async fn chat(&self, messages: &[Message], _tools: &[Value]) -> Result<Message> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            let next = self.replies.lock().unwrap().pop_front();
+            Ok(next.unwrap_or_else(|| Message::new("assistant", "")))
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Call {
+        Send { channel: u64, content: String, reply_to: Option<u64>, embed: Option<Embed> },
+        React { channel: u64, message: u64, emoji: String },
+        History { channel: u64, before: Option<u64>, limit: u8 },
+    }
+
+    #[derive(Default)]
+    pub struct FakeDiscord {
+        pub calls: Mutex<Vec<Call>>,
+    }
+
+    #[async_trait]
+    impl DiscordOut for FakeDiscord {
+        async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Call::Send { channel, content: content.into(), reply_to, embed: embed.cloned() });
+            Ok(1000 + calls.len() as u64)
+        }
+        async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()> {
+            self.calls.lock().unwrap().push(Call::React { channel, message, emoji: emoji.into() });
+            Ok(())
+        }
+        async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
+            self.calls.lock().unwrap().push(Call::History { channel, before, limit });
+            Ok(vec![])
+        }
+    }
+
+    pub fn call(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call_{name}"),
+            kind: "function".into(),
+            function: FunctionCall { name: name.into(), arguments: args.to_string() },
+        }
+    }
+
+    pub fn reply(calls: Vec<ToolCall>) -> Message {
+        Message { role: "assistant".into(), tool_calls: Some(calls), ..Default::default() }
+    }
+
+    pub fn msg(id: u64, author_id: u64, at_s: i64, content: &str) -> Msg {
+        Msg {
+            id,
+            channel_id: 10,
+            author_id,
+            author: format!("user{author_id}"),
+            content: content.into(),
+            reply_to: None,
+            created_at: at_s * 1000,
+            mentions_me: false,
+        }
+    }
+
+    pub fn agent(script: Vec<Message>) -> Agent<ScriptedLlm, FakeDiscord> {
+        let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
+        Agent::new(ScriptedLlm::new(script), FakeDiscord::default(), store, vec![10])
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    const NOW_MS: i64 = 1_000_000;
+
+    fn turn(mode: Mode) -> Turn {
+        Turn::new(mode, Instant::now(), NOW_MS)
+    }
+
+    async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: &str) -> Value {
+        serde_json::from_str(&a.dispatch(t, name, args).await).expect("tool results are JSON")
+    }
+
+    fn err(v: &Value) -> &str {
+        v["error"].as_str().unwrap_or_else(|| panic!("expected error, got {v}"))
+    }
+
+    fn sends(a: &Agent<ScriptedLlm, FakeDiscord>) -> Vec<Call> {
+        let calls = a.discord.calls.lock().unwrap();
+        calls.iter().filter(|c| matches!(c, Call::Send { .. })).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_and_bad_arguments_are_error_results() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        assert!(err(&run(&mut a, &mut t, "fly", "{}").await).contains("unknown tool"));
+        assert!(err(&run(&mut a, &mut t, "add_reaction", "{not json").await).contains("invalid arguments"));
+        assert!(err(&run(&mut a, &mut t, "add_reaction", "").await).contains("channel_id"));
+        assert!(err(&run(&mut a, &mut t, "send_message", "[1,2]").await).contains("invalid arguments"));
+        // update_notes only exists in reflection
+        assert!(err(&run(&mut a, &mut t, "update_notes", r#"{"text":"x"}"#).await).contains("unknown tool"));
+        assert!(a.discord.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_chat_groups_bursts_and_marks_read() {
+        let mut a = agent(vec![]);
+        {
+            let s = a.store.lock().unwrap();
+            for m in [msg(1, 7, 0, "how do I"), msg(2, 7, 10, "read a file"), msg(3, 7, 20, "in rust?"), msg(4, 8, 30, "hi")] {
+                s.insert_message(&m).unwrap();
+            }
+            s.add_reaction(4, "👋", 7).unwrap();
+        }
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["author"], "user7");
+        assert_eq!(blocks[0]["channel_id"], "10");
+        let ids: Vec<&str> = blocks[0]["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert_eq!(blocks[1]["messages"][0]["reactions"], json!(["👋x1"]));
+        assert_eq!(a.store.lock().unwrap().unread_count(None).unwrap(), 0);
+        assert!(v.get("new_unread").is_none());
+
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        assert!(v["blocks"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_message_stale_guard_refuses_once_per_burst() {
+        let mut a = agent(vec![]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "q")).unwrap();
+        let mut t = turn(Mode::Tick);
+        let send = r#"{"channel_id":"10","content":"hi"}"#;
+
+        assert!(err(&run(&mut a, &mut t, "send_message", send).await).contains("stale"));
+        assert!(sends(&a).is_empty());
+
+        run(&mut a, &mut t, "read_chat", "{}").await;
+        assert_eq!(run(&mut a, &mut t, "send_message", send).await["ok"], true);
+
+        // a new message arrives mid-tick: refused once, then let through
+        a.store.lock().unwrap().insert_message(&msg(2, 7, 5, "more")).unwrap();
+        assert!(err(&run(&mut a, &mut t, "send_message", send).await).contains("stale"));
+        assert_eq!(run(&mut a, &mut t, "send_message", send).await["ok"], true);
+        assert_eq!(sends(&a).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn results_carry_new_unread_and_sleep_sets_wake_time() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "sleep", r#"{"seconds":60}"#).await;
+        assert!(v.get("new_unread").is_none());
+        assert_eq!(a.store.lock().unwrap().get_kv("next_wake_at").unwrap().as_deref(), Some("1060000"));
+
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "q")).unwrap();
+        let v = run(&mut a, &mut t, "sleep", r#"{"seconds":120}"#).await;
+        assert_eq!(v["new_unread"], 1);
+    }
+
+    #[tokio::test]
+    async fn long_send_is_split_and_replies_with_first_chunk() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let args = json!({"channel_id": "10", "content": "x".repeat(2500), "reply_to": "1",
+                          "embed": {"title": "T", "color": 255}});
+        let v = run(&mut a, &mut t, "send_message", &args.to_string()).await;
+        assert_eq!(v["message_ids"].as_array().unwrap().len(), 2);
+        let s = sends(&a);
+        let embed = Embed { title: Some("T".into()), description: None, color: Some(255) };
+        assert!(matches!(&s[0], Call::Send { reply_to: Some(1), embed: None, content, .. } if content.len() == 2000));
+        assert!(matches!(&s[1], Call::Send { reply_to: None, embed: Some(e), content, .. } if content.len() == 500 && *e == embed));
+    }
+
+    #[tokio::test]
+    async fn send_message_enforces_allowlist_and_rate_limit() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        assert!(err(&run(&mut a, &mut t, "send_message", r#"{"channel_id":"99","content":"x"}"#).await).contains("not allowed"));
+        for _ in 0..3 {
+            assert_eq!(run(&mut a, &mut t, "send_message", r#"{"channel_id":10,"content":"x"}"#).await["ok"], true);
+        }
+        assert!(err(&run(&mut a, &mut t, "send_message", r#"{"channel_id":10,"content":"x"}"#).await).contains("rate"));
+        assert_eq!(sends(&a).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn add_reaction_accepts_string_or_number_ids_and_ignore_ends_turn() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "add_reaction", r#"{"channel_id":10,"message_id":"1","emoji":"🎉"}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(a.discord.calls.lock().unwrap()[0], Call::React { channel: 10, message: 1, emoji: "🎉".into() });
+        assert!(!t.ended);
+        run(&mut a, &mut t, "ignore", r#"{"reason":"small talk"}"#).await;
+        assert!(t.ended);
+    }
+}
