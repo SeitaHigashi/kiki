@@ -23,6 +23,8 @@ Look at what you posted and how people reacted or replied. Then call update_note
 list (at most 10 bullet points) of concrete guidelines for yourself: what worked, what to do \
 less, what people seem to want. Keep the useful parts of your current notes. If nothing \
 should change, call done.";
+const BACKGROUND_MESSAGES: usize = 5;
+const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
 
@@ -219,12 +221,31 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
-    fn system_prompt(&self) -> Result<String> {
+    fn system_prompt(&self, channel: u64) -> Result<String> {
         let mut p = SYSTEM_PROMPT.to_string();
         if let Some(notes) = self.db(|s| s.get_kv("notes"))? {
             p.push_str("\n# Learned notes (from your own reflection)\n");
             p.push_str(&notes);
             p.push('\n');
+        }
+        let mut bg = String::new();
+        for &ch in self.allowed.iter().filter(|&&c| c != channel) {
+            let msgs = self.db(|s| s.recent(ch, BACKGROUND_MESSAGES))?;
+            if msgs.is_empty() {
+                continue;
+            }
+            bg.push_str(&format!("## channel {ch}\n"));
+            for m in msgs {
+                let mut content: String = m.content.chars().take(BACKGROUND_CHARS).collect();
+                if content.len() < m.content.len() {
+                    content.push('…');
+                }
+                bg.push_str(&format!("{}: {content}\n", m.author));
+            }
+        }
+        if !bg.is_empty() {
+            p.push_str("\n# Other channels (background only — do not reply to these here)\n");
+            p.push_str(&bg);
         }
         Ok(p)
     }
@@ -236,7 +257,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "New turn for channel {channel}. There are {unread} unread messages in channel {channel}. \
              Call read_chat, then decide: reply, react, or ignore."
         );
-        let system = self.system_prompt()?;
+        let system = self.system_prompt(channel)?;
         self.run_loop(Mode::Tick, Some(channel), system, user, now, now_ms).await
     }
 
@@ -862,6 +883,41 @@ mod loop_tests {
         let user = reqs[0][1].content.as_deref().unwrap();
         assert!(user.contains("2 unread") && user.contains("channel 20"), "{user}");
         assert!(!user.contains("10"), "{user}");
+    }
+
+    #[tokio::test]
+    async fn tick_system_prompt_has_other_channels_as_background() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20, 30];
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&msg(1, 7, 0, "current-channel text")).unwrap();
+            for i in 0..6 {
+                s.insert_message(&Msg { channel_id: 20, ..msg(10 + i, 8, i as i64, &format!("bg{i}")) }).unwrap();
+            }
+            s.insert_message(&Msg { channel_id: 20, ..msg(20, 9, 9, &"あ".repeat(300)) }).unwrap();
+        }
+        a.tick(10, Instant::now(), 0).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        let system = reqs[0][0].content.as_deref().unwrap();
+        let bg = &system[system.find("# Other channels").expect("background section")..];
+        assert!(bg.contains("channel 20"), "{bg}");
+        assert!(!bg.contains("channel 30"), "channels without messages are left out: {bg}");
+        assert!(!bg.contains("bg0") && !bg.contains("bg1"), "only the last 5: {bg}");
+        assert!(bg.contains("user8: bg2") && bg.contains("user8: bg5"), "{bg}");
+        assert!(bg.contains(&format!("user9: {}…", "あ".repeat(200))), "{bg}");
+        assert!(!bg.contains(&"あ".repeat(201)), "{bg}");
+        assert!(!system.contains("current-channel text"));
+    }
+
+    #[tokio::test]
+    async fn background_section_is_omitted_without_other_messages() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "x")).unwrap();
+        a.tick(10, Instant::now(), 0).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        assert!(!reqs[0][0].content.as_deref().unwrap().contains("# Other channels"));
     }
 
     #[tokio::test]
