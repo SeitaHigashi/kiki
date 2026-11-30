@@ -1,5 +1,6 @@
 //! Pure timing logic (debounce, rate limit); `now` is always passed in.
 
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const MESSAGE_WINDOW: Duration = Duration::from_millis(3000);
@@ -38,6 +39,29 @@ impl Debouncer {
 
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+const RATE_MAX: usize = 3;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// At most `RATE_MAX` bot messages per channel in any `RATE_WINDOW` (sliding).
+#[derive(Default)]
+pub struct RateLimiter {
+    sent: HashMap<u64, VecDeque<Instant>>,
+}
+
+impl RateLimiter {
+    pub fn try_acquire(&mut self, channel: u64, now: Instant) -> bool {
+        let q = self.sent.entry(channel).or_default();
+        while q.front().is_some_and(|&t| now.duration_since(t) >= RATE_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= RATE_MAX {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 }
 
@@ -115,5 +139,28 @@ mod tests {
         // a fresh burst gets a fresh 30s cap
         d.on_message(t0 + ms(40_000), false);
         assert_eq!(d.deadline(), Some(t0 + ms(43_000)));
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn allows_3_per_60s_per_channel_sliding() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut r = RateLimiter::default();
+        assert!(r.try_acquire(1, t0));
+        assert!(r.try_acquire(1, t0 + s(10)));
+        assert!(r.try_acquire(1, t0 + s(20)));
+        assert!(!r.try_acquire(1, t0 + s(30)));
+        // other channels are independent
+        assert!(r.try_acquire(2, t0 + s(30)));
+        // the first slot frees at t0+60, the second at t0+70
+        assert!(!r.try_acquire(1, t0 + s(59)));
+        assert!(r.try_acquire(1, t0 + s(60)));
+        assert!(!r.try_acquire(1, t0 + s(65)));
+        assert!(r.try_acquire(1, t0 + s(70)));
     }
 }
