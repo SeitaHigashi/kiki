@@ -18,6 +18,13 @@ use crate::timing::RateLimiter;
 
 const DISCORD_MAX_CHARS: usize = 2000;
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
+const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
+Look at what you posted and how people reacted or replied. Then call update_notes with a short \
+list (at most 10 bullet points) of concrete guidelines for yourself: what worked, what to do \
+less, what people seem to want. Keep the useful parts of your current notes. If nothing \
+should change, call done.";
+const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
+const REFLECT_AFTER_MESSAGES: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EndReason {
@@ -237,6 +244,46 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(Outcome { end: EndReason::MaxSteps, calls: t.calls })
     }
 
+    /// Reflection is due after 6h or 10 bot messages since the last one (and only if
+    /// the bot said anything). The first call only starts the clock.
+    pub fn should_reflect(&self, now_ms: i64) -> Result<bool> {
+        let Some(last) = self.db(|s| s.get_kv("last_reflection_at"))? else {
+            self.db(|s| s.set_kv("last_reflection_at", &now_ms.to_string()))?;
+            return Ok(false);
+        };
+        let last: i64 = last.parse().unwrap_or(0);
+        let said = self.db(|s| s.bot_messages_since(last))?;
+        Ok(said >= REFLECT_AFTER_MESSAGES || (said > 0 && now_ms - last >= REFLECT_AFTER_MS))
+    }
+
+    /// Shows the model its recent messages with the reactions/replies they got and lets
+    /// it rewrite `notes`, which the next tick's system prompt includes.
+    pub async fn reflect(&mut self, now: Instant, now_ms: i64) -> Result<Outcome> {
+        let (report, notes) = self.db(|s| {
+            let mut report = String::new();
+            for (id, ch, content) in s.recent_bot_messages(20)? {
+                report.push_str(&format!("## message {id} in channel {ch}\n{content}\n"));
+                let reactions = s.reactions(id)?;
+                if !reactions.is_empty() {
+                    let r: Vec<String> = reactions.iter().map(|(e, n)| format!("{e}x{n}")).collect();
+                    report.push_str(&format!("reactions: {}\n", r.join(" ")));
+                }
+                for r in s.replies_to(id)? {
+                    report.push_str(&format!("reply from {}: {}\n", r.author, r.content));
+                }
+                report.push('\n');
+            }
+            Ok((report, s.get_kv("notes")?))
+        })?;
+        let user = format!(
+            "Your current notes:\n{}\n\nYour recent messages and how people responded:\n\n{report}",
+            notes.as_deref().unwrap_or("(none)")
+        );
+        let outcome = self.run_loop(Mode::Reflection, REFLECTION_PROMPT.into(), user, now, now_ms).await?;
+        self.db(|s| s.set_kv("last_reflection_at", &now_ms.to_string()))?;
+        Ok(outcome)
+    }
+
     fn db<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Result<T> {
         Ok(f(&self.store.lock().expect("store mutex poisoned"))?)
     }
@@ -368,6 +415,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "update_notes" => {
                 let text = req_str(&args, "text")?;
                 self.db(|s| s.set_kv("notes", text))?;
+                t.ended = true;
                 Ok(json!({"ok": true}))
             }
             "done" => {
@@ -674,5 +722,62 @@ mod loop_tests {
         assert!(o.calls.is_empty());
         assert_eq!(a.llm.requests.lock().unwrap().len(), 1);
         assert!(a.discord.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reflection_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    const HOUR_MS: i64 = 3_600_000;
+
+    #[tokio::test]
+    async fn reflection_sees_feedback_and_notes_reach_next_tick() {
+        let mut a = agent(vec![
+            reply(vec![call("update_notes", json!({"text": "コードは短く示す"}))]),
+            Message::new("assistant", ""),
+        ]);
+        {
+            let s = a.store.lock().unwrap();
+            s.record_bot_message(500, 10, "deploy手順はこちら", 0).unwrap();
+            s.add_reaction(500, "👍", 7).unwrap();
+            let mut r = msg(2, 7, 5, "助かった");
+            r.reply_to = Some(500);
+            s.insert_message(&r).unwrap();
+        }
+
+        let o = a.reflect(Instant::now(), 1000).await.unwrap();
+        assert_eq!(o.end, EndReason::Done, "update_notes ends the reflection run");
+        assert_eq!(o.calls[0].0, "update_notes");
+        {
+            let s = a.store.lock().unwrap();
+            assert_eq!(s.get_kv("notes").unwrap().as_deref(), Some("コードは短く示す"));
+            assert_eq!(s.get_kv("last_reflection_at").unwrap().as_deref(), Some("1000"));
+        }
+
+        a.tick(Instant::now(), 2000).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        let prompt = reqs[0][1].content.as_deref().unwrap();
+        for needle in ["deploy手順はこちら", "👍", "助かった"] {
+            assert!(prompt.contains(needle), "reflection prompt lacks {needle}: {prompt}");
+        }
+        assert!(reqs[1][0].content.as_deref().unwrap().contains("コードは短く示す"));
+    }
+
+    #[test]
+    fn should_reflect_after_6h_or_10_bot_messages() {
+        let a = agent(vec![]);
+        // first call only starts the clock
+        assert!(!a.should_reflect(0).unwrap());
+        assert!(!a.should_reflect(7 * HOUR_MS).unwrap(), "nothing said, nothing to reflect on");
+        a.store.lock().unwrap().record_bot_message(1, 10, "x", 1000).unwrap();
+        assert!(!a.should_reflect(2 * HOUR_MS).unwrap());
+        assert!(a.should_reflect(6 * HOUR_MS).unwrap());
+        for id in 2..=10 {
+            a.store.lock().unwrap().record_bot_message(id, 10, "x", 2000).unwrap();
+        }
+        assert!(a.should_reflect(3000).unwrap());
     }
 }

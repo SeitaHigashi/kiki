@@ -172,6 +172,35 @@ impl Store {
         Ok(())
     }
 
+    /// Most recent bot messages, oldest first: (id, channel_id, content).
+    pub fn recent_bot_messages(&self, limit: usize) -> rusqlite::Result<Vec<(u64, u64, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, channel_id, content FROM
+               (SELECT * FROM bot_messages ORDER BY created_at DESC, id DESC LIMIT ?1)
+             ORDER BY created_at, id",
+        )?;
+        let rows = st.query_map(params![limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?;
+        rows.collect()
+    }
+
+    pub fn bot_messages_since(&self, since_ms: i64) -> rusqlite::Result<usize> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM bot_messages WHERE created_at > ?1",
+            params![since_ms],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+    }
+
+    pub fn replies_to(&self, message_id: u64) -> rusqlite::Result<Vec<Msg>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE reply_to = ?1 ORDER BY created_at, id"))?;
+        let rows = st.query_map(params![message_id as i64], msg_from_row)?;
+        rows.collect()
+    }
+
     pub fn get_kv(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))
