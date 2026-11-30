@@ -1,0 +1,284 @@
+//! SQLite inbox and agent state. All state lives here (Ralph-style ticks).
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    content TEXT NOT NULL,
+    reply_to INTEGER,
+    created_at INTEGER NOT NULL,
+    mentions_me INTEGER NOT NULL DEFAULT 0,
+    read INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL,
+    emoji TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (message_id, emoji, user_id)
+);
+CREATE TABLE IF NOT EXISTS bot_messages (
+    id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// An incoming message. Snowflakes fit in i64; `created_at` is unix ms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Msg {
+    pub id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub author: String,
+    pub content: String,
+    pub reply_to: Option<u64>,
+    pub created_at: i64,
+    pub mentions_me: bool,
+}
+
+/// Consecutive messages from one author in one channel, answered as one thought.
+#[derive(Debug)]
+pub struct Block {
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub author: String,
+    pub messages: Vec<Msg>,
+}
+
+const BURST_GAP_MS: i64 = 60_000;
+
+/// Merges consecutive messages (same channel, same author, gap <= 60s) into blocks.
+pub fn group_bursts(msgs: Vec<Msg>) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    for m in msgs {
+        if let Some(b) = blocks.last_mut() {
+            let last = b.messages.last().expect("blocks are never empty");
+            if b.channel_id == m.channel_id
+                && b.author_id == m.author_id
+                && m.created_at - last.created_at <= BURST_GAP_MS
+            {
+                b.messages.push(m);
+                continue;
+            }
+        }
+        blocks.push(Block {
+            channel_id: m.channel_id,
+            author_id: m.author_id,
+            author: m.author.clone(),
+            messages: vec![m],
+        });
+    }
+    blocks
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn msg_from_row(r: &Row) -> rusqlite::Result<Msg> {
+    Ok(Msg {
+        id: r.get::<_, i64>(0)? as u64,
+        channel_id: r.get::<_, i64>(1)? as u64,
+        author_id: r.get::<_, i64>(2)? as u64,
+        author: r.get(3)?,
+        content: r.get(4)?,
+        reply_to: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        created_at: r.get(6)?,
+        mentions_me: r.get(7)?,
+    })
+}
+
+const MSG_COLS: &str = "id, channel_id, author_id, author, content, reply_to, created_at, mentions_me";
+
+impl Store {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn insert_message(&self, m: &Msg) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO messages (id, channel_id, author_id, author, content, reply_to, created_at, mentions_me)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                m.id as i64,
+                m.channel_id as i64,
+                m.author_id as i64,
+                m.author,
+                m.content,
+                m.reply_to.map(|v| v as i64),
+                m.created_at,
+                m.mentions_me
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest unread first, so a `limit` leaves the newest ones unread for the next read.
+    pub fn unread(&self, channel: Option<u64>, limit: usize) -> rusqlite::Result<Vec<Msg>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages WHERE read = 0 AND (?1 IS NULL OR channel_id = ?1)
+             ORDER BY created_at, id LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![channel.map(|c| c as i64), limit as i64], msg_from_row)?;
+        rows.collect()
+    }
+
+    pub fn unread_count(&self, channel: Option<u64>) -> rusqlite::Result<usize> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE read = 0 AND (?1 IS NULL OR channel_id = ?1)",
+            params![channel.map(|c| c as i64)],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+    }
+
+    pub fn mark_read(&self, ids: &[u64]) -> rusqlite::Result<()> {
+        let mut st = self.conn.prepare("UPDATE messages SET read = 1 WHERE id = ?1")?;
+        for id in ids {
+            st.execute(params![*id as i64])?;
+        }
+        Ok(())
+    }
+
+    pub fn add_reaction(&self, message_id: u64, emoji: &str, user_id: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO reactions (message_id, emoji, user_id) VALUES (?1, ?2, ?3)",
+            params![message_id as i64, emoji, user_id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// (emoji, count) for one message, in first-seen order.
+    pub fn reactions(&self, message_id: u64) -> rusqlite::Result<Vec<(String, u32)>> {
+        let mut st = self.conn.prepare(
+            "SELECT emoji, COUNT(*) FROM reactions WHERE message_id = ?1 GROUP BY emoji ORDER BY MIN(rowid)",
+        )?;
+        let rows = st.query_map(params![message_id as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    pub fn get_kv(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: u64, author_id: u64, at_s: i64, content: &str) -> Msg {
+        Msg {
+            id,
+            channel_id: 10,
+            author_id,
+            author: format!("user{author_id}"),
+            content: content.into(),
+            reply_to: None,
+            created_at: at_s * 1000,
+            mentions_me: false,
+        }
+    }
+
+    #[test]
+    fn insert_unread_and_mark_read() {
+        let s = Store::open(":memory:").unwrap();
+        s.insert_message(&msg(1, 7, 0, "a")).unwrap();
+        s.insert_message(&msg(2, 7, 1, "b")).unwrap();
+        let mut other = msg(3, 8, 2, "c");
+        other.channel_id = 11;
+        other.reply_to = Some(1);
+        other.mentions_me = true;
+        s.insert_message(&other).unwrap();
+        // duplicate gateway delivery is ignored
+        s.insert_message(&msg(1, 7, 0, "a")).unwrap();
+
+        assert_eq!(s.unread_count(None).unwrap(), 3);
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 2);
+        let all = s.unread(None, 50).unwrap();
+        assert_eq!(all.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(all[2], other);
+
+        // limit takes the oldest first
+        let first = s.unread(Some(10), 1).unwrap();
+        assert_eq!(first[0].id, 1);
+
+        s.mark_read(&[1, 3]).unwrap();
+        assert_eq!(s.unread_count(None).unwrap(), 1);
+        assert_eq!(s.unread(None, 50).unwrap()[0].id, 2);
+    }
+
+    #[test]
+    fn reactions_are_counted_per_emoji() {
+        let s = Store::open(":memory:").unwrap();
+        s.add_reaction(1, "🎉", 7).unwrap();
+        s.add_reaction(1, "🎉", 8).unwrap();
+        s.add_reaction(1, "🎉", 8).unwrap(); // duplicate event
+        s.add_reaction(1, "👍", 7).unwrap();
+        assert_eq!(
+            s.reactions(1).unwrap(),
+            vec![("🎉".to_string(), 2), ("👍".to_string(), 1)]
+        );
+        assert!(s.reactions(2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn kv_roundtrip() {
+        let s = Store::open(":memory:").unwrap();
+        assert_eq!(s.get_kv("notes").unwrap(), None);
+        s.set_kv("notes", "be brief").unwrap();
+        s.set_kv("notes", "be briefer").unwrap();
+        assert_eq!(s.get_kv("notes").unwrap().as_deref(), Some("be briefer"));
+    }
+
+    #[test]
+    fn same_author_within_60s_is_one_block() {
+        let blocks = group_bursts(vec![
+            msg(1, 7, 0, "how do I"),
+            msg(2, 7, 20, "read a file"),
+            msg(3, 7, 80, "in rust?"),
+        ]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].author_id, 7);
+        assert_eq!(blocks[0].messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn other_author_or_long_gap_splits_blocks() {
+        let blocks = group_bursts(vec![
+            msg(1, 7, 0, "a"),
+            msg(2, 8, 5, "b"),
+            msg(3, 7, 10, "c"),
+            msg(4, 7, 71, "d"),
+        ]);
+        let ids: Vec<Vec<u64>> = blocks
+            .iter()
+            .map(|b| b.messages.iter().map(|m| m.id).collect())
+            .collect();
+        assert_eq!(ids, vec![vec![1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn different_channels_never_merge() {
+        let mut b = msg(2, 7, 1, "b");
+        b.channel_id = 11;
+        let blocks = group_bursts(vec![msg(1, 7, 0, "a"), b]);
+        assert_eq!(blocks.len(), 2);
+    }
+}
