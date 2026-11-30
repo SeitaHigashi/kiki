@@ -65,6 +65,8 @@ pub enum Mode {
 /// State of one tick / reflection run. Nothing here survives the run.
 pub struct Turn {
     pub mode: Mode,
+    /// The channel this tick is about (`None` for reflection). Writes are limited to it.
+    pub channel: Option<u64>,
     pub now: Instant,
     pub now_ms: i64,
     pub ended: bool,
@@ -74,8 +76,8 @@ pub struct Turn {
 }
 
 impl Turn {
-    pub fn new(mode: Mode, now: Instant, now_ms: i64) -> Self {
-        Self { mode, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new() }
+    pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
+        Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new() }
     }
 }
 
@@ -96,8 +98,8 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
         Mode::Tick => vec![
             tool(
                 "read_chat",
-                "Read unread messages (and mark them read). Consecutive posts by one author are grouped into one block.",
-                json!({"channel_id": id("optional channel filter"), "limit": {"type": "integer"}}),
+                "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block.",
+                json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
                 &[],
             ),
             tool(
@@ -208,23 +210,30 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(p)
     }
 
-    pub async fn tick(&mut self, now: Instant, now_ms: i64) -> Result<Outcome> {
-        let unread = self.db(|s| s.unread_count(None))?;
-        let channels: Vec<String> = self.allowed.iter().map(u64::to_string).collect();
+    /// One turn about one channel.
+    pub async fn tick(&mut self, channel: u64, now: Instant, now_ms: i64) -> Result<Outcome> {
+        let unread = self.db(|s| s.unread_count(Some(channel)))?;
         let user = format!(
-            "New turn. There are {unread} unread messages in channels [{}]. \
-             Call read_chat, then decide: reply, react, or ignore.",
-            channels.join(", ")
+            "New turn for channel {channel}. There are {unread} unread messages in channel {channel}. \
+             Call read_chat, then decide: reply, react, or ignore."
         );
         let system = self.system_prompt()?;
-        self.run_loop(Mode::Tick, system, user, now, now_ms).await
+        self.run_loop(Mode::Tick, Some(channel), system, user, now, now_ms).await
     }
 
     /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
-    pub async fn run_loop(&mut self, mode: Mode, system: String, user: String, now: Instant, now_ms: i64) -> Result<Outcome> {
+    pub async fn run_loop(
+        &mut self,
+        mode: Mode,
+        channel: Option<u64>,
+        system: String,
+        user: String,
+        now: Instant,
+        now_ms: i64,
+    ) -> Result<Outcome> {
         let tools = tool_schemas(mode);
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
-        let mut t = Turn::new(mode, now, now_ms);
+        let mut t = Turn::new(mode, channel, now, now_ms);
         for _ in 0..self.max_steps {
             let reply = self.llm.chat(&msgs, &tools).await?;
             let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
@@ -243,6 +252,21 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         }
         tracing::warn!(max_steps = self.max_steps, "agent loop hit max_steps");
         Ok(Outcome { end: EndReason::MaxSteps, calls: t.calls })
+    }
+
+    /// Pending `sleep` wake times (channel, unix ms) over the allowed channels.
+    pub fn wake_times(&self) -> Result<Vec<(u64, i64)>> {
+        let mut out = Vec::new();
+        for &ch in &self.allowed {
+            if let Some(w) = self.db(|s| s.get_kv(&format!("next_wake_at:{ch}")))?.and_then(|v| v.parse().ok()) {
+                out.push((ch, w));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_wake(&self, channel: u64) -> Result<()> {
+        self.db(|s| s.set_kv(&format!("next_wake_at:{channel}"), ""))
     }
 
     /// Reflection is due after 6h or 10 bot messages since the last one (and only if
@@ -280,7 +304,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "Your current notes:\n{}\n\nYour recent messages and how people responded:\n\n{report}",
             notes.as_deref().unwrap_or("(none)")
         );
-        let outcome = self.run_loop(Mode::Reflection, REFLECTION_PROMPT.into(), user, now, now_ms).await?;
+        let outcome = self.run_loop(Mode::Reflection, None, REFLECTION_PROMPT.into(), user, now, now_ms).await?;
         self.db(|s| s.set_kv("last_reflection_at", &now_ms.to_string()))?;
         Ok(outcome)
     }
@@ -296,6 +320,15 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(())
     }
 
+    /// Writing tools may only target the channel the tick is about.
+    fn check_writable(t: &Turn, ch: u64) -> Result<u64> {
+        match t.channel {
+            Some(cur) if cur == ch => Ok(ch),
+            Some(cur) => bail!("you can only write to the current channel {cur}"),
+            None => bail!("no current channel in this turn"),
+        }
+    }
+
     /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
     pub async fn dispatch(&mut self, t: &mut Turn, name: &str, raw_args: &str) -> String {
         t.calls.push((name.to_string(), raw_args.to_string()));
@@ -303,7 +336,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             Ok(v) => v,
             Err(e) => json!({"error": e.to_string()}),
         };
-        let unread = self.db(|s| s.unread_count(None)).unwrap_or(0);
+        let unread = self.db(|s| s.unread_count(t.channel)).unwrap_or(0);
         if unread > 0 {
             v["new_unread"] = unread.into();
         }
@@ -325,10 +358,13 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
         match name {
             "read_chat" => {
-                let ch = opt_id(&args, "channel_id")?;
+                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+                if let Some(ch) = opt_id(&args, "channel_id")?.filter(|&c| c != cur) {
+                    bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
+                }
                 let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
                 let blocks = self.db(|s| {
-                    let msgs = s.unread(ch, limit)?;
+                    let msgs = s.unread(Some(cur), limit)?;
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
                     let mut out = Vec::new();
                     for b in group_bursts(msgs) {
@@ -360,7 +396,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 Ok(json!({"messages": msgs}))
             }
             "send_message" => {
-                let ch = req_id(&args, "channel_id")?;
+                let ch = Self::check_writable(t, req_id(&args, "channel_id")?)?;
                 self.check_channel(ch)?;
                 let content = args["content"].as_str().unwrap_or("");
                 let reply_to = opt_id(&args, "reply_to")?;
@@ -396,7 +432,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 Ok(json!({"ok": true, "message_ids": ids}))
             }
             "add_reaction" => {
-                let ch = req_id(&args, "channel_id")?;
+                let ch = Self::check_writable(t, req_id(&args, "channel_id")?)?;
                 self.check_channel(ch)?;
                 let message = req_id(&args, "message_id")?;
                 let emoji = req_str(&args, "emoji")?;
@@ -410,7 +446,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             }
             "sleep" => {
                 let secs = args["seconds"].as_f64().ok_or_else(|| anyhow!("missing seconds"))?.clamp(10.0, 86_400.0) as i64;
-                self.db(|s| s.set_kv("next_wake_at", &(t.now_ms + secs * 1000).to_string()))?;
+                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+                self.db(|s| s.set_kv(&format!("next_wake_at:{cur}"), &(t.now_ms + secs * 1000).to_string()))?;
                 Ok(json!({"ok": true, "wake_in_seconds": secs}))
             }
             "update_notes" => {
@@ -524,7 +561,7 @@ mod dispatch_tests {
     const NOW_MS: i64 = 1_000_000;
 
     fn turn(mode: Mode) -> Turn {
-        Turn::new(mode, Instant::now(), NOW_MS)
+        Turn::new(mode, Some(10), Instant::now(), NOW_MS)
     }
 
     async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: &str) -> Value {
@@ -538,6 +575,50 @@ mod dispatch_tests {
     fn sends(a: &Agent<ScriptedLlm, FakeDiscord>) -> Vec<Call> {
         let calls = a.discord.calls.lock().unwrap();
         calls.iter().filter(|c| matches!(c, Call::Send { .. })).cloned().collect()
+    }
+
+    fn other(id: u64, at_s: i64, content: &str) -> Msg {
+        Msg { channel_id: 20, ..msg(id, 8, at_s, content) }
+    }
+
+    #[tokio::test]
+    async fn read_chat_is_scoped_to_the_turn_channel() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&msg(1, 7, 0, "here")).unwrap();
+            s.insert_message(&other(2, 1, "there")).unwrap();
+        }
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["channel_id"], "10");
+        // other channels' unread do not count for this turn
+        assert!(v.get("new_unread").is_none(), "{v}");
+        assert_eq!(a.store.lock().unwrap().unread_count(Some(20)).unwrap(), 1);
+
+        let v = run(&mut a, &mut t, "read_chat", r#"{"channel_id":"20"}"#).await;
+        assert!(err(&v).contains("read_channel"));
+        assert_eq!(a.store.lock().unwrap().unread_count(Some(20)).unwrap(), 1);
+        // explicitly naming the turn channel is fine
+        assert!(run(&mut a, &mut t, "read_chat", r#"{"channel_id":"10"}"#).await["blocks"].is_array());
+
+        a.store.lock().unwrap().insert_message(&msg(3, 7, 5, "more")).unwrap();
+        assert_eq!(run(&mut a, &mut t, "done", "{}").await["new_unread"], 1);
+    }
+
+    #[tokio::test]
+    async fn writes_are_limited_to_the_turn_channel() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "send_message", r#"{"channel_id":"20","content":"x"}"#).await;
+        assert!(err(&v).contains("you can only write to the current channel 10"));
+        let v = run(&mut a, &mut t, "add_reaction", r#"{"channel_id":20,"message_id":"1","emoji":"👍"}"#).await;
+        assert!(err(&v).contains("you can only write to the current channel 10"));
+        assert!(a.discord.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -608,11 +689,23 @@ mod dispatch_tests {
         let mut t = turn(Mode::Tick);
         let v = run(&mut a, &mut t, "sleep", r#"{"seconds":60}"#).await;
         assert!(v.get("new_unread").is_none());
-        assert_eq!(a.store.lock().unwrap().get_kv("next_wake_at").unwrap().as_deref(), Some("1060000"));
+        assert_eq!(a.store.lock().unwrap().get_kv("next_wake_at:10").unwrap().as_deref(), Some("1060000"));
 
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "q")).unwrap();
         let v = run(&mut a, &mut t, "sleep", r#"{"seconds":120}"#).await;
         assert_eq!(v["new_unread"], 1);
+    }
+
+    #[tokio::test]
+    async fn sleep_wakes_only_its_own_channel() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        assert!(a.wake_times().unwrap().is_empty());
+        let mut t = Turn::new(Mode::Tick, Some(20), Instant::now(), NOW_MS);
+        run(&mut a, &mut t, "sleep", r#"{"seconds":30}"#).await;
+        assert_eq!(a.wake_times().unwrap(), vec![(20, NOW_MS + 30_000)]);
+        a.clear_wake(20).unwrap();
+        assert!(a.wake_times().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -633,7 +726,7 @@ mod dispatch_tests {
     async fn send_message_enforces_allowlist_and_rate_limit() {
         let mut a = agent(vec![]);
         let mut t = turn(Mode::Tick);
-        assert!(err(&run(&mut a, &mut t, "send_message", r#"{"channel_id":"99","content":"x"}"#).await).contains("not allowed"));
+        assert!(err(&run(&mut a, &mut t, "send_message", r#"{"channel_id":"99","content":"x"}"#).await).contains("current channel 10"));
         for _ in 0..3 {
             assert_eq!(run(&mut a, &mut t, "send_message", r#"{"channel_id":10,"content":"x"}"#).await["ok"], true);
         }
@@ -673,7 +766,7 @@ mod loop_tests {
         ]);
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "deploy succeeded!")).unwrap();
 
-        let o = a.tick(Instant::now(), 0).await.unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
         assert_eq!(names(&o), ["read_chat", "add_reaction", "done"]);
         assert_eq!(*a.discord.calls.lock().unwrap(), vec![Call::React { channel: 10, message: 1, emoji: "🎉".into() }]);
@@ -701,7 +794,7 @@ mod loop_tests {
         ]);
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "main関数は?")).unwrap();
 
-        let o = a.tick(Instant::now(), 0).await.unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::NoToolCall);
         assert_eq!(names(&o), ["read_chat", "send_message", "send_message"]);
         let calls = a.discord.calls.lock().unwrap();
@@ -711,9 +804,26 @@ mod loop_tests {
     }
 
     #[tokio::test]
+    async fn tick_prompt_names_only_its_channel() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&msg(1, 7, 0, "a")).unwrap();
+            s.insert_message(&Msg { channel_id: 20, ..msg(2, 7, 0, "b") }).unwrap();
+            s.insert_message(&Msg { channel_id: 20, ..msg(3, 7, 0, "c") }).unwrap();
+        }
+        a.tick(20, Instant::now(), 0).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        let user = reqs[0][1].content.as_deref().unwrap();
+        assert!(user.contains("2 unread") && user.contains("channel 20"), "{user}");
+        assert!(!user.contains("10"), "{user}");
+    }
+
+    #[tokio::test]
     async fn loop_stops_at_max_steps() {
         let mut a = agent((0..20).map(|_| reply(vec![call("read_chat", json!({}))])).collect());
-        let o = a.tick(Instant::now(), 0).await.unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::MaxSteps);
         assert_eq!(a.llm.requests.lock().unwrap().len(), 8);
     }
@@ -721,7 +831,7 @@ mod loop_tests {
     #[tokio::test]
     async fn no_tool_call_ends_immediately() {
         let mut a = agent(vec![Message::new("assistant", "hello")]);
-        let o = a.tick(Instant::now(), 0).await.unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::NoToolCall);
         assert!(o.calls.is_empty());
         assert_eq!(a.llm.requests.lock().unwrap().len(), 1);
@@ -761,7 +871,7 @@ mod reflection_tests {
             assert_eq!(s.get_kv("last_reflection_at").unwrap().as_deref(), Some("1000"));
         }
 
-        a.tick(Instant::now(), 2000).await.unwrap();
+        a.tick(10, Instant::now(), 2000).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
         let prompt = reqs[0][1].content.as_deref().unwrap();
         for needle in ["deploy手順はこちら", "👍", "助かった"] {

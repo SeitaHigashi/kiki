@@ -162,27 +162,29 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
     const IDLE: Duration = Duration::from_secs(600);
     loop {
         let (now, now_ms) = (Instant::now(), unix_ms());
-        let (wake_at, unread) = {
-            let s = agent.store.lock().unwrap();
-            let wake = s.get_kv("next_wake_at").ok().flatten().and_then(|v| v.parse::<i64>().ok());
-            (wake, s.unread_count(None).unwrap_or(0))
-        };
-        let wake_due = wake_at.is_some_and(|w| now_ms >= w);
-        let due = debouncer.lock().unwrap().due_channels(now);
-        let debounce_due = !due.is_empty();
+        let wakes = agent.wake_times().unwrap_or_default();
+        // serial worker: debounce-due channels in deadline order, then sleep-due ones
+        let mut due = debouncer.lock().unwrap().due_channels(now);
+        for &(ch, w) in &wakes {
+            if now_ms >= w && !due.contains(&ch) {
+                due.push(ch);
+            }
+        }
 
-        if wake_due || debounce_due {
+        if !due.is_empty() {
             for ch in due {
                 debouncer.lock().unwrap().reset(ch);
-            }
-            if wake_due {
-                let _ = agent.store.lock().unwrap().set_kv("next_wake_at", "");
-            }
-            // messages that arrived mid-tick may already have been read by that tick
-            if unread > 0 || wake_due {
-                match agent.tick(now, now_ms).await {
-                    Ok(o) => tracing::info!(end = ?o.end, calls = o.calls.len(), "tick finished"),
-                    Err(e) => tracing::error!(error = %e, "tick failed"),
+                let wake_due = wakes.iter().any(|&(c, w)| c == ch && now_ms >= w);
+                if wake_due {
+                    let _ = agent.clear_wake(ch);
+                }
+                // messages that arrived mid-tick may already have been read by that tick
+                let unread = agent.store.lock().unwrap().unread_count(Some(ch)).unwrap_or(0);
+                if unread > 0 || wake_due {
+                    match agent.tick(ch, Instant::now(), unix_ms()).await {
+                        Ok(o) => tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), "tick finished"),
+                        Err(e) => tracing::error!(channel = ch, error = %e, "tick failed"),
+                    }
                 }
             }
             continue;
@@ -199,7 +201,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
         if let Some(d) = debouncer.lock().unwrap().deadline() {
             next = next.min(d);
         }
-        if let Some(w) = wake_at {
+        for &(_, w) in &wakes {
             next = next.min(now + Duration::from_millis((w - now_ms).max(0) as u64));
         }
         tokio::select! {
@@ -304,7 +306,7 @@ async fn dry_run(path: &str) -> Result<()> {
     }
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), Arc::new(Mutex::new(store)), vec![fx.channel_id]);
     let started = Instant::now();
-    let o = agent.tick(Instant::now(), now_ms).await?;
+    let o = agent.tick(fx.channel_id, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
     for (name, args) in &o.calls {
         println!("{name} {args}");
