@@ -1,0 +1,95 @@
+# discord-agent: a Muse-style autonomous Discord agent (Rust + local LLM)
+
+## Context
+- Goal: a Discord agent that behaves like Meta's Muse. It does not answer every message by reflex. It reads the chat through a tool and decides whether to reply, react, or stay quiet. It uses Discord-native expression: reactions, code blocks, markdown, embeds, replies.
+- Decisions so far: Rust; a local OpenAI-compatible LLM (`http://127.0.0.1:8888/v1`); built-in tools instead of a separate MCP server; all four loop ideas (agent loop, self-paced tick, reflection loop, Ralph-style stateless iterations with state kept in the DB).
+- Measured 2026-11-30: `ternary-bonsai-2.5-27b` with `reasoning_effort: "none"` handles OpenAI tool calling. A test of "deploy succeeded!" returned `add_reaction(🎉)` in about 3 seconds (406 prompt tokens, 27 tok/s).
+- `~/src/discord-agent` is empty and not a git repo yet. The flake devShell reuses the pattern in `~/src/fukurou/flake.nix` (rust-overlay stable).
+
+## Architecture (one binary, single crate)
+
+```
+serenity gateway ──events──▶ SQLite inbox (messages, reactions)  ──Notify──▶ tick loop
+                                                                              │
+              (fresh prompt each tick = Ralph: state only from DB)            ▼
+                    agent loop: LLM ⇄ tools until no tool call / done / max_steps
+                    tools → Discord HTTP + SQLite
+```
+
+1. **Gateway (observe only)**: the serenity `EventHandler` writes `message` and `reaction_add` events into SQLite and calls `Notify`. It never replies itself. Messages from bots and from channels outside the allowlist are dropped.
+2. **Self-paced tick**: wakes on a Notify, debounced 3s so bursts of messages are batched, or when `next_wake_at` arrives. A mention or DM skips the debounce. The model can call the `sleep(seconds)` tool to set the next wake time.
+3. **Agent loop** (per tick): the system prompt, persona, and `notes` (learned guidelines) go in fresh every tick. Conversation context is not carried between ticks: Ralph-style, all state lives in the DB. The loop calls `/chat/completions` with tools, runs each tool call, and appends the result. It ends when the model returns no tool calls or calls `done`, or at `max_steps=8`.
+4. **Reflection loop**: runs on a separate timer, every 6h or after 10 bot messages. It shows the LLM its own recent messages plus the reactions and replies they got, and has it rewrite `notes` with the `update_notes` tool. The new `notes` go into the next tick's system prompt.
+
+### Consecutive posts (連投) handling
+- **Incoming bursts**: the debounce restarts on every new message *and* on `typing_start` from the same channel (Discord sends typing roughly every 8s while typing). It is capped at 30s so a chat that never stops typing still gets a turn. A mention shortens the window to 1.5s but does not skip it, because a mention is often followed by the rest of the question.
+- **Grouping**: `read_chat` merges consecutive messages from the same author (gap of 60s or less) into one block that lists every message id. The model then answers the whole thought once and can reply to or react on any specific message id in it.
+- **Messages arriving mid-loop**: every tool result carries `new_unread: N` when messages arrived during the tick. `send_message` refuses once (`stale: new messages arrived, call read_chat first`) when new unread messages exist in the target channel since the last `read_chat`, so the bot does not reply to half a burst. It goes through on the next call after `read_chat`.
+- **Bot's own multi-post**: a tick may send several messages, for example a short line and then a code block. The rate limit is per channel, at most 3 messages per 60s (sliding window), instead of a fixed 20s gap between messages.
+
+### Tools (OpenAI function schema, dispatched by one `match`)
+| tool | role |
+|---|---|
+| `read_chat(channel_id?, limit)` | returns unread messages (id, author, content, reply-to, existing reactions) and marks them read. This is the "response_chat" entry point |
+| `read_history(channel_id, before_id?, limit)` | fetches older context through the Discord API |
+| `send_message(channel_id, content, reply_to?, embed?)` | sends markdown or code blocks, and an embed (title, description, color) if given. Splits at 2000 chars and closes any unclosed ``` fence before sending |
+| `add_reaction(channel_id, message_id, emoji)` | Unicode emoji or a custom emoji `name:id` |
+| `ignore(reason)` | explicitly skips the turn; the reason is logged for reflection |
+| `sleep(seconds)` | sets the next self-paced wake time |
+| `update_notes(text)` | reflection only: replaces the learned guidelines |
+| `done()` | ends the loop |
+
+### Safety rails (code, not prompt)
+- Channel allowlist. At most 3 bot messages per channel per 60s; a call over the limit returns an error to the model. Bots never respond to other bots.
+- Unknown tools and broken JSON arguments come back to the LLM as error results, which makes the loop self-correct. Hitting `max_steps` ends the tick with a log line.
+
+## Step 0: Nix flake dev environment (before any Rust code)
+Reuse the pattern from `~/src/shirube/flake.nix` and `~/src/shirube/.envrc` (nixos-unstable, rust-overlay with `inputs.nixpkgs.follows`, flake-utils), trimmed down. `direnv` is installed (`/etc/profiles/per-user/seita/bin/direnv`).
+- `flake.nix`
+  - `devShells.default`: `rust-bin.stable.latest.default` with the extensions `rust-src`, `rust-analyzer`, `clippy`, `rustfmt`; plus `cargo-watch` (the TDD loop: `cargo watch -x test`), `cargo-nextest`, `sqlite` (inspecting the DB by hand). No openssl or pkg-config: serenity and reqwest use rustls, and rusqlite is bundled.
+  - `packages.default`: `rustPlatform.buildRustPackage` with `cargoHash`. Use `fetchCargoVendor`, not `cargoLock.lockFile`; see the 403 note in shirube's flake. Keep `doCheck = true`: every unit test is offline (fakes plus in-memory SQLite), so the build runs them inside the sandbox.
+  - `checks.default = self.packages.${system}.default`: `nix flake check` builds the package and therefore runs the tests. No separate test derivation is needed, unlike shirube's.
+- `.envrc`: `use flake` plus `dotenv_if_exists .env`. The user runs `direnv allow` once.
+- `rust-toolchain` is pinned through `flake.lock`, and both `flake.lock` and `Cargo.lock` are committed.
+- `git init` happens in this step, and `.gitignore` covers `target/`, `.env`, `*.db`, `result`, `.direnv/`.
+- Done when: `nix develop -c cargo --version` works; `nix develop -c cargo test` passes on the crate skeleton (one trivial test); `nix build` and `nix flake check` pass. Measure each of these before step 1 of the TDD order starts.
+
+## Files
+- `flake.nix`, `.envrc`, `.gitignore`: see Step 0.
+- `Cargo.toml`: `serenity` (gateway, model, http, rustls), `tokio`, `reqwest` (json, rustls), `serde`/`serde_json`, `rusqlite` (bundled), `anyhow`, `tracing`/`tracing-subscriber`. No OpenAI SDK; one hand-written request/response struct is enough.
+- `src/main.rs`: env config, plus wiring for the gateway and the tick/reflection tasks.
+- `src/store.rs`: SQLite schema (`messages`, `reactions`, `bot_messages`, `kv` (`notes`, `next_wake_at`)) and queries.
+- `src/llm.rs`: the `chat(messages, tools)` call.
+- `src/agent.rs`: tool schemas, dispatch, the agent loop, the tick, and reflection.
+- `prompts/system.md`: Muse-style behaviour rules (when to reply versus react versus stay quiet; use code blocks for code; keep it short), plus the persona.
+- `.env.example`: `DISCORD_TOKEN`, `LLM_BASE_URL`, `LLM_MODEL=ternary-bonsai-2.5-27b`, `ALLOWED_CHANNELS`, `DB_PATH`. `.env` goes in `.gitignore`.
+- `CLAUDE.md`: a short project note on the running model, the endpoint, and the measured tool-calling result.
+
+## Development: TDD (red → green → refactor)
+Two seams make the logic testable without the network:
+- `trait Llm { async fn chat(&self, msgs, tools) -> Reply }`, implemented by `OpenAiLlm` and by `ScriptedLlm` (replays canned replies and records the requests it received).
+- `trait DiscordOut { send, react, history }`, implemented by serenity `Http` and by `FakeDiscord` (records calls).
+- Time comes in as a `now: Instant` parameter (no `sleep` in tests), so the debounce and rate-limit logic are pure functions.
+- The store tests use in-memory SQLite (`:memory:`).
+
+Test order. Write each test first, watch it fail, then implement:
+1. `split_message`: 2000-char split, fence closed and reopened across chunks, multi-byte safe.
+2. `Debouncer`: message or typing resets the window; 30s cap; a mention shortens it to 1.5s.
+3. `RateLimiter`: 3 per 60s per channel, sliding.
+4. `store`: insert, unread, mark read; burst grouping (same author, gap of 60s or less → one block; another author or a longer gap → split).
+5. Tool dispatch: unknown tool or bad JSON → an error result, not a panic; `send_message` stale guard; `new_unread` annotation.
+6. Agent loop with `ScriptedLlm` + `FakeDiscord`: read_chat → add_reaction → done; a model-driven reply chain of two messages; termination at `max_steps`; no tool call → end.
+7. Reflection: bot messages and their reactions → prompt; `update_notes` persists, and the next tick's system prompt contains it.
+8. Wire-up only (gateway handler, `OpenAiLlm`): covered by the dry run and the real-path check below, not by unit tests.
+
+Delegation: `vanguard` (Sonnet), following the test order above, one commit per green step. The main session reviews each step's tests before the implementation lands.
+
+## Verification
+1. Inside `nix develop`: `cargo test` passes all of the above, and `cargo clippy -- -D warnings` is clean. `nix flake check` passes, so the same tests also run in the Nix sandbox.
+2. Real LLM, no Discord: `cargo run -- --dry-run` reads seed messages into SQLite, runs one tick against the real `ternary-bonsai-2.5-27b`, and logs the tool calls instead of sending to Discord. Check four cases (a mention question → reply, a celebratory post → reaction, small talk → ignore, a question split over 3 consecutive posts → one reply covering all of them) and record the real results.
+3. Real path: the user creates a bot in the Discord Developer Portal (enable the Message Content intent, invite it to a test server, put the token in `.env`). Then confirm on the actual server: a reply with a code block, a reaction, staying quiet, and that a reflection run updates `notes`.
+
+## Deferred (add when needed)
+- Exposing the tools over MCP (rmcp stdio) → when Claude Code or another agent needs the same tools.
+- NixOS module, systemd unit, and the token via agenix → after the real-path check passes.
+- Slash commands, voice, image generation (`bonsai-image` and similar) → on request.
