@@ -11,6 +11,8 @@ Design and TDD order: see `docs/PLAN.md`.
 - **When `Cargo.lock` changes, `cargoHash` in `flake.nix` goes stale.** Set it to
   `pkgs.lib.fakeHash`, run `nix build`, paste the `got:` hash.
 - New files must be `git add`ed before any `nix` command sees them.
+- `dontCargoUseSystemLibs = true` in `flake.nix` is load-bearing: nixpkgs' cargo hook
+  otherwise forces `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`, ignoring rusqlite `bundled` (link fails).
 - Package builds with nixpkgs' rustc (1.99 as of 2026-11-30); the dev shell uses
   rust-overlay stable (1.100). Don't rely on features newer than nixpkgs' rustc.
 
@@ -19,3 +21,5 @@ Design and TDD order: see `docs/PLAN.md`.
 - Model `ternary-bonsai-2.5-27b`, send `reasoning_effort: "none"`.
 - Measured 2026-11-30: tool calling works (celebration message -> `add_reaction(🎉)`,
   ~3 s, 406 prompt tokens, ~27 tok/s).
+- Dry run (real LLM, no Discord): `cargo run -- --dry-run fixtures/dryrun-<case>.json`
+  prints the tool calls of one tick.

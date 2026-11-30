@@ -311,7 +311,7 @@ async fn dry_run(path: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--dry-run") => dry_run(args.get(2).context("usage: discord-agent --dry-run <fixture.json>")?).await,
