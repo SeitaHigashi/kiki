@@ -93,3 +93,12 @@ Delegation: `vanguard` (Sonnet), following the test order above, one commit per 
 - Exposing the tools over MCP (rmcp stdio) → when Claude Code or another agent needs the same tools.
 - NixOS module, systemd unit, and the token via agenix → after the real-path check passes.
 - Slash commands, voice, image generation (`bonsai-image` and similar) → on request.
+
+## Revision 2026-12-01: per-channel ticks with cross-channel background
+Supersedes the global debounce, the global `next_wake_at`, and the optional `read_chat` channel filter described above.
+- Debounce is per channel (`timing::Debouncers`). A single serial worker in `run_ticks` ticks the due channels in deadline order.
+- Each tick covers exactly one channel. `read_chat` reads only that channel. `send_message` and `add_reaction` reject any other channel in code. `new_unread` counts only that channel.
+- `sleep` stores its wake time per channel (kv key `next_wake_at:<ch>`).
+- `read_channel(channel_id, limit)`: read-only view of another allowed channel; marks nothing read.
+- The tick system prompt includes "Other channels (background only)", with the last 5 messages of each other channel. Not implemented yet: crosspost and summarization (add when prompts grow too long).
+- Dry runs on 2026-12-01 (`~/share/out/discord-agent/20261201-002815/`): in isolation the reply did not mention the other channel's topic; for the reference case the model called `read_channel` and answered with that channel's info. The 4 earlier cases behaved as before.
