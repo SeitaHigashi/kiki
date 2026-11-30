@@ -1,0 +1,12 @@
+{
+  "channel_id": 100,
+  "target_channel": 100,
+  "messages": [
+    {"id": 11, "channel_id": 200, "author_id": 8, "author": "bob", "at_s": 0,
+     "content": "デプロイの件、木曜15:00に変更になりました"},
+    {"id": 12, "channel_id": 200, "author_id": 9, "author": "carol", "at_s": 15,
+     "content": "了解です、木曜15時ですね"},
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 60,
+     "content": "<@999> さっき別チャンネルで話してたデプロイっていつになった？"}
+  ]
+}

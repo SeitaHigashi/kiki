@@ -1,0 +1,16 @@
+{
+  "channel_id": 100,
+  "target_channel": 100,
+  "messages": [
+    {"id": 11, "channel_id": 200, "author_id": 8, "author": "bob", "at_s": 0,
+     "content": "明日のデプロイ、何時からにする？"},
+    {"id": 12, "channel_id": 200, "author_id": 9, "author": "carol", "at_s": 10,
+     "content": "10時からでどう？DBマイグレーションが先だから30分見ておきたい"},
+    {"id": 13, "channel_id": 200, "author_id": 8, "author": "bob", "at_s": 20,
+     "content": "OK、10時開始で。ロールバック手順は俺が書いとく"},
+    {"id": 14, "channel_id": 200, "author_id": 10, "author": "dave", "at_s": 30,
+     "content": "了解！監視ダッシュボードは自分が見てます"},
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 60,
+     "content": "<@999> Pythonで辞書をキーでソートして表示するにはどう書けばいい？"}
+  ]
+}

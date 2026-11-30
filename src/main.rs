@@ -248,13 +248,17 @@ async fn run_bot() -> Result<()> {
 /// Dry-run fixture: messages seeded into an in-memory DB before one real-LLM tick.
 #[derive(Deserialize)]
 struct Fixture {
+    /// default channel of messages without their own `channel_id`
     channel_id: u64,
+    /// channel that is ticked (default: `channel_id`); other channels are read background
+    target_channel: Option<u64>,
     messages: Vec<FixtureMsg>,
 }
 
 #[derive(Deserialize)]
 struct FixtureMsg {
     id: u64,
+    channel_id: Option<u64>,
     author_id: u64,
     author: String,
     content: String,
@@ -287,15 +291,18 @@ impl DiscordOut for LogOut {
     }
 }
 
-async fn dry_run(path: &str) -> Result<()> {
-    let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
-    let store = Store::open(":memory:")?;
-    let now_ms = unix_ms();
-    let base = now_ms - 120_000;
+/// Seeds the fixture; returns (target channel, allowed channels).
+fn seed_fixture(fx: &Fixture, store: &Store, base: i64) -> Result<(u64, Vec<u64>)> {
+    let target = fx.target_channel.unwrap_or(fx.channel_id);
+    let mut allowed = vec![target];
     for m in &fx.messages {
+        let channel_id = m.channel_id.unwrap_or(fx.channel_id);
+        if !allowed.contains(&channel_id) {
+            allowed.push(channel_id);
+        }
         store.insert_message(&Msg {
             id: m.id,
-            channel_id: fx.channel_id,
+            channel_id,
             author_id: m.author_id,
             author: m.author.clone(),
             content: m.content.clone(),
@@ -303,10 +310,22 @@ async fn dry_run(path: &str) -> Result<()> {
             created_at: base + m.at_s * 1000,
             mentions_me: m.mentions_me,
         })?;
+        if channel_id != target {
+            store.mark_read(&[m.id])?;
+        }
     }
-    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), Arc::new(Mutex::new(store)), vec![fx.channel_id]);
+    allowed.sort_unstable();
+    Ok((target, allowed))
+}
+
+async fn dry_run(path: &str) -> Result<()> {
+    let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
+    let store = Store::open(":memory:")?;
+    let now_ms = unix_ms();
+    let (target, allowed) = seed_fixture(&fx, &store, now_ms - 120_000)?;
+    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), Arc::new(Mutex::new(store)), allowed);
     let started = Instant::now();
-    let o = agent.tick(fx.channel_id, Instant::now(), now_ms).await?;
+    let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
     for (name, args) in &o.calls {
         println!("{name} {args}");
@@ -322,5 +341,36 @@ async fn main() -> Result<()> {
         Some("--dry-run") => dry_run(args.get(2).context("usage: discord-agent --dry-run <fixture.json>")?).await,
         None => run_bot().await,
         Some(other) => bail!("unknown argument {other}; usage: discord-agent [--dry-run <fixture.json>]"),
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn old_single_channel_fixtures_still_load() {
+        let fx: Fixture = serde_json::from_str(&std::fs::read_to_string("fixtures/dryrun-burst.json").unwrap()).unwrap();
+        let store = Store::open(":memory:").unwrap();
+        let (target, allowed) = seed_fixture(&fx, &store, 0).unwrap();
+        assert_eq!((target, allowed), (100, vec![100]));
+        assert_eq!(store.unread_count(Some(100)).unwrap(), 3);
+    }
+
+    #[test]
+    fn other_channels_are_seeded_as_already_read_background() {
+        let fx: Fixture = serde_json::from_str(
+            r#"{"channel_id": 100, "target_channel": 100, "messages": [
+                {"id": 1, "channel_id": 200, "author_id": 8, "author": "bob", "content": "deploy"},
+                {"id": 2, "author_id": 7, "author": "alice", "content": "q", "at_s": 5}
+            ]}"#,
+        )
+        .unwrap();
+        let store = Store::open(":memory:").unwrap();
+        let (target, allowed) = seed_fixture(&fx, &store, 1000).unwrap();
+        assert_eq!((target, allowed), (100, vec![100, 200]));
+        assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
+        assert_eq!(store.unread_count(Some(200)).unwrap(), 0);
+        assert_eq!(store.recent(100, 5).unwrap()[0].created_at, 6000);
     }
 }
