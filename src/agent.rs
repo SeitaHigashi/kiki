@@ -17,6 +17,21 @@ use crate::store::{group_bursts, Msg, Store};
 use crate::timing::RateLimiter;
 
 const DISCORD_MAX_CHARS: usize = 2000;
+const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EndReason {
+    NoToolCall,
+    Done,
+    MaxSteps,
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub end: EndReason,
+    /// (tool name, raw arguments) in call order.
+    pub calls: Vec<(String, String)>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Embed {
@@ -172,6 +187,54 @@ pub struct Agent<L, D> {
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
         Self { llm, discord, store, allowed, max_steps: 8, limiter: RateLimiter::default() }
+    }
+
+    /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
+    fn system_prompt(&self) -> Result<String> {
+        let mut p = SYSTEM_PROMPT.to_string();
+        if let Some(notes) = self.db(|s| s.get_kv("notes"))? {
+            p.push_str("\n# Learned notes (from your own reflection)\n");
+            p.push_str(&notes);
+            p.push('\n');
+        }
+        Ok(p)
+    }
+
+    pub async fn tick(&mut self, now: Instant, now_ms: i64) -> Result<Outcome> {
+        let unread = self.db(|s| s.unread_count(None))?;
+        let channels: Vec<String> = self.allowed.iter().map(u64::to_string).collect();
+        let user = format!(
+            "New turn. There are {unread} unread messages in channels [{}]. \
+             Call read_chat, then decide: reply, react, or ignore.",
+            channels.join(", ")
+        );
+        let system = self.system_prompt()?;
+        self.run_loop(Mode::Tick, system, user, now, now_ms).await
+    }
+
+    /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
+    pub async fn run_loop(&mut self, mode: Mode, system: String, user: String, now: Instant, now_ms: i64) -> Result<Outcome> {
+        let tools = tool_schemas(mode);
+        let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
+        let mut t = Turn::new(mode, now, now_ms);
+        for _ in 0..self.max_steps {
+            let reply = self.llm.chat(&msgs, &tools).await?;
+            let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
+            msgs.push(reply);
+            if calls.is_empty() {
+                return Ok(Outcome { end: EndReason::NoToolCall, calls: t.calls });
+            }
+            for c in &calls {
+                let result = self.dispatch(&mut t, &c.function.name, &c.function.arguments).await;
+                tracing::info!(tool = %c.function.name, args = %c.function.arguments, %result, "tool call");
+                msgs.push(Message::tool_result(&c.id, result));
+            }
+            if t.ended {
+                return Ok(Outcome { end: EndReason::Done, calls: t.calls });
+            }
+        }
+        tracing::warn!(max_steps = self.max_steps, "agent loop hit max_steps");
+        Ok(Outcome { end: EndReason::MaxSteps, calls: t.calls })
     }
 
     fn db<T>(&self, f: impl FnOnce(&Store) -> rusqlite::Result<T>) -> Result<T> {
@@ -536,5 +599,80 @@ mod dispatch_tests {
         assert!(!t.ended);
         run(&mut a, &mut t, "ignore", r#"{"reason":"small talk"}"#).await;
         assert!(t.ended);
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    fn names(o: &Outcome) -> Vec<&str> {
+        o.calls.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn read_chat_then_react_then_done() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("add_reaction", json!({"channel_id": "10", "message_id": "1", "emoji": "🎉"}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "deploy succeeded!")).unwrap();
+
+        let o = a.tick(Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(names(&o), ["read_chat", "add_reaction", "done"]);
+        assert_eq!(*a.discord.calls.lock().unwrap(), vec![Call::React { channel: 10, message: 1, emoji: "🎉".into() }]);
+
+        let reqs = a.llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0][0].role, "system");
+        assert!(reqs[0][0].content.as_deref().unwrap().contains("read_chat"));
+        assert!(reqs[0][1].content.as_deref().unwrap().contains("1 unread"));
+        let tool_msg = reqs[1].last().unwrap();
+        assert_eq!(tool_msg.role, "tool");
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_read_chat"));
+        assert!(tool_msg.content.as_deref().unwrap().contains("deploy succeeded!"));
+    }
+
+    #[tokio::test]
+    async fn model_driven_two_message_reply_then_no_tool_call_ends() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![
+                call("send_message", json!({"channel_id": "10", "content": "こうです", "reply_to": "1"})),
+                call("send_message", json!({"channel_id": "10", "content": "```rust\nfn main() {}\n```"})),
+            ]),
+            Message::new("assistant", "ok"),
+        ]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "main関数は?")).unwrap();
+
+        let o = a.tick(Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::NoToolCall);
+        assert_eq!(names(&o), ["read_chat", "send_message", "send_message"]);
+        let calls = a.discord.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(&calls[0], Call::Send { reply_to: Some(1), .. }));
+        assert!(matches!(&calls[1], Call::Send { content, .. } if content.starts_with("```rust")));
+    }
+
+    #[tokio::test]
+    async fn loop_stops_at_max_steps() {
+        let mut a = agent((0..20).map(|_| reply(vec![call("read_chat", json!({}))])).collect());
+        let o = a.tick(Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::MaxSteps);
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn no_tool_call_ends_immediately() {
+        let mut a = agent(vec![Message::new("assistant", "hello")]);
+        let o = a.tick(Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::NoToolCall);
+        assert!(o.calls.is_empty());
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 1);
+        assert!(a.discord.calls.lock().unwrap().is_empty());
     }
 }
