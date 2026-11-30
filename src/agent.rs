@@ -103,6 +103,12 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
                 &[],
             ),
             tool(
+                "read_channel",
+                "Look at recent messages of another channel for background (read-only; you cannot reply there this turn).",
+                json!({"channel_id": id("channel id"), "limit": {"type": "integer"}}),
+                &["channel_id"],
+            ),
+            tool(
                 "read_history",
                 "Fetch older messages of a channel from Discord for more context.",
                 json!({"channel_id": id("channel id"), "before_id": id("optional message id"), "limit": {"type": "integer"}}),
@@ -183,6 +189,19 @@ fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
         v["reactions"] = reactions.iter().map(|(e, n)| format!("{e}x{n}")).collect::<Vec<_>>().into();
     }
     v
+}
+
+/// Burst-grouped messages as read_chat / read_channel return them.
+fn blocks_json(s: &Store, msgs: Vec<Msg>) -> rusqlite::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for b in group_bursts(msgs) {
+        let mut ms = Vec::new();
+        for m in &b.messages {
+            ms.push(msg_json(m, &s.reactions(m.id)?));
+        }
+        out.push(json!({"channel_id": b.channel_id.to_string(), "author": b.author, "messages": ms}));
+    }
+    Ok(out)
 }
 
 pub struct Agent<L, D> {
@@ -366,17 +385,16 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 let blocks = self.db(|s| {
                     let msgs = s.unread(Some(cur), limit)?;
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
-                    let mut out = Vec::new();
-                    for b in group_bursts(msgs) {
-                        let mut ms = Vec::new();
-                        for m in &b.messages {
-                            ms.push(msg_json(m, &s.reactions(m.id)?));
-                        }
-                        out.push(json!({"channel_id": b.channel_id.to_string(), "author": b.author, "messages": ms}));
-                    }
-                    Ok(out)
+                    blocks_json(s, msgs)
                 })?;
                 t.stale_refused.clear();
+                Ok(json!({"blocks": blocks}))
+            }
+            "read_channel" => {
+                let ch = req_id(&args, "channel_id")?;
+                self.check_channel(ch)?;
+                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+                let blocks = self.db(|s| blocks_json(s, s.recent(ch, limit)?))?;
                 Ok(json!({"blocks": blocks}))
             }
             "read_history" => {
@@ -607,6 +625,32 @@ mod dispatch_tests {
 
         a.store.lock().unwrap().insert_message(&msg(3, 7, 5, "more")).unwrap();
         assert_eq!(run(&mut a, &mut t, "done", "{}").await["new_unread"], 1);
+    }
+
+    #[tokio::test]
+    async fn read_channel_shows_other_channel_without_marking_read() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&other(1, 0, "old")).unwrap();
+            s.mark_read(&[1]).unwrap();
+            s.insert_message(&other(2, 10, "deploy moved")).unwrap();
+            s.insert_message(&Msg { author_id: 9, author: "user9".into(), ..other(3, 20, "ok") }).unwrap();
+        }
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "read_channel", r#"{"channel_id":"20","limit":2}"#).await;
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "{v}");
+        assert_eq!(blocks[0]["channel_id"], "20");
+        assert_eq!(blocks[0]["messages"][0]["content"], "deploy moved");
+        assert_eq!(blocks[1]["author"], "user9");
+        assert_eq!(a.store.lock().unwrap().unread_count(Some(20)).unwrap(), 2);
+
+        let v = run(&mut a, &mut t, "read_channel", r#"{"channel_id":"99"}"#).await;
+        assert!(err(&v).contains("not allowed"));
+        let mut r = turn(Mode::Reflection);
+        assert!(err(&run(&mut a, &mut r, "read_channel", r#"{"channel_id":"20"}"#).await).contains("unknown tool"));
     }
 
     #[tokio::test]

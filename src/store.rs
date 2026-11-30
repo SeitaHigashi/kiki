@@ -131,6 +131,17 @@ impl Store {
         rows.collect()
     }
 
+    /// Newest `limit` messages of a channel (read or not), returned oldest first.
+    pub fn recent(&self, channel: u64, limit: usize) -> rusqlite::Result<Vec<Msg>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM
+               (SELECT * FROM messages WHERE channel_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2)
+             ORDER BY created_at, id"
+        ))?;
+        let rows = st.query_map(params![channel as i64, limit as i64], msg_from_row)?;
+        rows.collect()
+    }
+
     pub fn unread_count(&self, channel: Option<u64>) -> rusqlite::Result<usize> {
         self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE read = 0 AND (?1 IS NULL OR channel_id = ?1)",
@@ -273,6 +284,19 @@ mod tests {
             vec![("🎉".to_string(), 2), ("👍".to_string(), 1)]
         );
         assert!(s.reactions(2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_returns_newest_n_oldest_first_regardless_of_read_state() {
+        let s = Store::open(":memory:").unwrap();
+        for (id, at) in [(1, 0), (2, 1), (3, 2), (4, 3)] {
+            s.insert_message(&msg(id, 7, at, "x")).unwrap();
+        }
+        s.insert_message(&Msg { channel_id: 11, ..msg(5, 7, 4, "y") }).unwrap();
+        s.mark_read(&[1, 2, 3]).unwrap();
+        let ids: Vec<u64> = s.recent(10, 3).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![2, 3, 4]);
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "recent does not mark read");
     }
 
     #[test]
