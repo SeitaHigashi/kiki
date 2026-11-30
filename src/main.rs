@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use agent::{Agent, DiscordOut, Embed};
 use llm::{Llm, OpenAiLlm};
 use store::{Msg, Store};
-use timing::Debouncer;
+use timing::Debouncers;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
@@ -53,7 +53,7 @@ fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
 /// Observe-only gateway handler: writes events to the store and wakes the tick loop.
 struct Handler {
     store: Arc<Mutex<Store>>,
-    debouncer: Arc<Mutex<Debouncer>>,
+    debouncer: Arc<Mutex<Debouncers>>,
     notify: Arc<Notify>,
     allowed: Vec<u64>,
     bot_id: AtomicU64,
@@ -75,7 +75,7 @@ impl EventHandler for Handler {
             tracing::error!(error = %e, "storing message failed");
             return;
         }
-        self.debouncer.lock().unwrap().on_message(Instant::now(), msg.mentions_me);
+        self.debouncer.lock().unwrap().on_message(msg.channel_id, Instant::now(), msg.mentions_me);
         self.notify.notify_one();
     }
 
@@ -95,7 +95,7 @@ impl EventHandler for Handler {
 
     async fn typing_start(&self, _ctx: Context, ev: TypingStartEvent) {
         if self.allowed.contains(&ev.channel_id.get()) && ev.user_id.get() != self.bot_id.load(Ordering::Relaxed) {
-            self.debouncer.lock().unwrap().on_typing(Instant::now());
+            self.debouncer.lock().unwrap().on_typing(ev.channel_id.get(), Instant::now());
             self.notify.notify_one();
         }
     }
@@ -157,7 +157,7 @@ impl DiscordOut for SerenityOut {
 
 /// Self-paced tick loop: runs a tick when the debounce window closes or the model's
 /// `sleep` wake time arrives, and a reflection when one is due.
-async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc<Mutex<Debouncer>>, notify: Arc<Notify>) {
+async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc<Mutex<Debouncers>>, notify: Arc<Notify>) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
     loop {
@@ -168,10 +168,13 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
             (wake, s.unread_count(None).unwrap_or(0))
         };
         let wake_due = wake_at.is_some_and(|w| now_ms >= w);
-        let debounce_due = debouncer.lock().unwrap().due(now);
+        let due = debouncer.lock().unwrap().due_channels(now);
+        let debounce_due = !due.is_empty();
 
         if wake_due || debounce_due {
-            debouncer.lock().unwrap().reset();
+            for ch in due {
+                debouncer.lock().unwrap().reset(ch);
+            }
             if wake_due {
                 let _ = agent.store.lock().unwrap().set_kv("next_wake_at", "");
             }
@@ -217,7 +220,7 @@ async fn run_bot() -> Result<()> {
         bail!("ALLOWED_CHANNELS is empty");
     }
     let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "discord-agent.db"))?));
-    let debouncer = Arc::new(Mutex::new(Debouncer::default()));
+    let debouncer = Arc::new(Mutex::new(Debouncers::default()));
     let notify = Arc::new(Notify::new());
 
     let handler = Handler {

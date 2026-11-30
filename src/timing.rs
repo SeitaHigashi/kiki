@@ -36,9 +36,38 @@ impl Debouncer {
     pub fn due(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|d| now >= d)
     }
+}
 
-    pub fn reset(&mut self) {
-        *self = Self::default();
+/// One `Debouncer` per channel, so a busy channel never delays a quiet one.
+#[derive(Default)]
+pub struct Debouncers(HashMap<u64, Debouncer>);
+
+impl Debouncers {
+    pub fn on_message(&mut self, channel: u64, now: Instant, mention: bool) {
+        self.0.entry(channel).or_default().on_message(now, mention);
+    }
+
+    pub fn on_typing(&mut self, channel: u64, now: Instant) {
+        if let Some(d) = self.0.get_mut(&channel) {
+            d.on_typing(now);
+        }
+    }
+
+    /// Channels whose window has closed, earliest deadline first.
+    pub fn due_channels(&self, now: Instant) -> Vec<u64> {
+        let mut due: Vec<(Instant, u64)> =
+            self.0.iter().filter(|(_, d)| d.due(now)).filter_map(|(&c, d)| Some((d.deadline()?, c))).collect();
+        due.sort();
+        due.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// Earliest pending deadline over all channels.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.0.values().filter_map(Debouncer::deadline).min()
+    }
+
+    pub fn reset(&mut self, channel: u64) {
+        self.0.remove(&channel);
     }
 }
 
@@ -132,13 +161,53 @@ mod tests {
     #[test]
     fn reset_clears_pending_state() {
         let t0 = Instant::now();
-        let mut d = Debouncer::default();
-        d.on_message(t0, false);
-        d.reset();
+        let mut d = Debouncers::default();
+        d.on_message(1, t0, false);
+        d.reset(1);
         assert_eq!(d.deadline(), None);
         // a fresh burst gets a fresh 30s cap
-        d.on_message(t0 + ms(40_000), false);
+        d.on_message(1, t0 + ms(40_000), false);
         assert_eq!(d.deadline(), Some(t0 + ms(43_000)));
+    }
+}
+
+#[cfg(test)]
+mod per_channel_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn activity_in_one_channel_does_not_delay_another() {
+        let t0 = Instant::now();
+        let mut d = Debouncers::default();
+        assert_eq!(d.deadline(), None);
+        d.on_message(2, t0, false);
+        d.on_message(1, t0 + ms(1000), false);
+        for s in 2..6 {
+            d.on_message(1, t0 + ms(s * 1000), false);
+            d.on_typing(1, t0 + ms(s * 1000));
+        }
+        // typing in a channel with no pending window opens nothing
+        d.on_typing(3, t0);
+        assert_eq!(d.deadline(), Some(t0 + ms(3000)));
+        assert_eq!(d.due_channels(t0 + ms(2999)), Vec::<u64>::new());
+        assert_eq!(d.due_channels(t0 + ms(3000)), vec![2]);
+        d.reset(2);
+        assert_eq!(d.deadline(), Some(t0 + ms(5000) + TYPING_WINDOW));
+        assert_eq!(d.due_channels(t0 + ms(60_000)), vec![1]);
+    }
+
+    #[test]
+    fn due_channels_come_back_in_deadline_order() {
+        let t0 = Instant::now();
+        let mut d = Debouncers::default();
+        d.on_message(1, t0, false);
+        d.on_message(2, t0 + ms(500), true);
+        d.on_message(3, t0 + ms(100), false);
+        assert_eq!(d.due_channels(t0 + ms(10_000)), vec![2, 1, 3]);
     }
 }
 
