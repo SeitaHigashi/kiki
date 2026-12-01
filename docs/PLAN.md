@@ -1,4 +1,4 @@
-# discord-agent: a Muse-style autonomous Discord agent (Rust + local LLM)
+# kiki (聴): a Muse-style autonomous Discord agent (Rust + local LLM)
 
 ## Current spec (as of 2026-12-01)
 This section summarises the system as it runs today. The sections after it are the original plan plus dated revisions; where they disagree, this section and the latest revision win.
@@ -187,6 +187,9 @@ Only sent on change. Code-driven, not an LLM tool.
 
 ## Revision 2026-12-01: idle thought in the Discord status
 The tick `done` tool takes a required `idle_thought` (one short Japanese line). `run_ticks` shows the last tick's line as `待機中（…）` while idle (first line, wrapping quotes/brackets stripped, max 30 chars); a tick ending in `ignore`, without a line, or with an error shows plain `待機中`. No extra LLM call.
+
+## Revision 2026-12-01: project renamed to kiki (聴)
+Crate, binary, flake `pname`/`mainProgram`, default `DB_PATH` (`kiki.db`), User-Agent and the dry-run output dir (`~/share/out/kiki/`) now use `kiki`. Paths in older revision notes keep their original `discord-agent` names because those runs were written there. The live `.env` sets `DB_PATH` explicitly, so the existing database is unaffected. The systemd unit (`/etc/nixos/modules/discord-agent.nix`) still runs `bin/discord-agent` and must switch to `bin/kiki` before this lands on `main`.
 
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).

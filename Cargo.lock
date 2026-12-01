@@ -196,7 +196,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "discord-agent"
+name = "kiki"
 version = "0.1.0"
 dependencies = [
  "anyhow",

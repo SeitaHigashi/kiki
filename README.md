@@ -1,4 +1,4 @@
-# discord-agent
+# kiki (聴)
 
 A Discord agent that behaves like Meta's Muse. It does not answer every message. On each
 turn the local LLM reads the chat through a tool (`read_chat`) and decides whether to
@@ -41,8 +41,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
 ```sh
 nix develop -c cargo build --release
 set -a; . ./.env; set +a
-D=~/share/out/discord-agent/$(date +%Y%m%d-%H%M%S)-live; mkdir -p "$D"
-NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/discord-agent > "$D/bot.log" 2>&1
+D=~/share/out/kiki/$(date +%Y%m%d-%H%M%S)-live; mkdir -p "$D"
+NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/kiki > "$D/bot.log" 2>&1
 ```
 
 - The log line `connected to Discord user=<name>` means it is online.
@@ -75,13 +75,13 @@ model is told how late), and a recurring one then moves to its next future slot 
 catching up.
 
 ```sh
-nix develop -c sqlite3 -readonly discord-agent.db "SELECT * FROM schedules;"
+nix develop -c sqlite3 -readonly kiki.db "SELECT * FROM schedules;"
 ```
 
 ## Dry run (real LLM, no Discord)
 
 ```sh
-./target/release/discord-agent --dry-run fixtures/dryrun-mention.json
+./target/release/kiki --dry-run fixtures/dryrun-mention.json
 ```
 
 This seeds the messages from the fixture, runs one turn against the configured LLM, and
@@ -89,7 +89,7 @@ prints the tool calls. Nothing is sent to Discord. There is one fixture per beha
 mention, celebration, smalltalk, burst, followup, xchan-isolation, xchan-reference,
 reaction-question, mention-bare, mention-unanswerable, name-address, schedule-remind and
 schedule-weekly. After changing the prompt or a tool, run all of them and keep the outputs
-in `~/share/out/discord-agent/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
+in `~/share/out/kiki/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
 (local time at `TZ_OFFSET_HOURS`) to pin the clock; otherwise the real time is used. The
 dry run also prints any schedules the turn stored. `"bot_name": "..."` sets the bot's
 name (default "the bot").
@@ -105,7 +105,7 @@ nix flake check                                    # sandboxed build + tests
 ## Inspect the DB
 
 ```sh
-nix develop -c sqlite3 -readonly discord-agent.db \
+nix develop -c sqlite3 -readonly kiki.db \
   "SELECT author, read, content FROM messages ORDER BY created_at DESC LIMIT 10;"
 ```
 
