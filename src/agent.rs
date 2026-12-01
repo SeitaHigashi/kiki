@@ -169,7 +169,7 @@ pub struct Agent<L, D> {
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 8, tz_offset_h: 9, web: None, limiter: RateLimiter::default() }
+        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -868,7 +868,7 @@ mod loop_tests {
         let mut a = agent((0..20).map(|_| reply(vec![call("read_chat", json!({}))])).collect());
         let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::MaxSteps);
-        assert_eq!(a.llm.requests.lock().unwrap().len(), 8);
+        assert_eq!(a.llm.requests.lock().unwrap().len(), a.max_steps);
     }
 
     #[tokio::test]
