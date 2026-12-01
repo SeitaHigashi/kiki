@@ -1,5 +1,30 @@
 # discord-agent: a Muse-style autonomous Discord agent (Rust + local LLM)
 
+## Current spec (as of 2026-12-01)
+This section summarises the system as it runs today. The sections after it are the original plan plus dated revisions; where they disagree, this section and the latest revision win.
+
+- **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels; Ralph-style, no carried context); `max_steps` = 8. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
+- **Tools:**
+  - `read_chat`: unread messages of this channel, burst-grouped. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
+  - `read_channel`: read-only view of another channel.
+  - `read_history`: older messages fetched through the Discord API.
+  - `send_message`: 2000-char split with code fences kept balanced; optional embed.
+  - `add_reaction`, `ignore`, `sleep`, `done`.
+  - `update_notes`: reflection only.
+- **Rails in code:**
+  - channel allowlist
+  - writes only to the current channel
+  - 3 messages / 60 s per channel
+  - stale guard: refuses one send when new messages arrived after `read_chat`
+  - mention guard: refuses one attempt to end a turn without a reply or reaction after a mention
+  - bot-authored messages are ignored
+- **Reactions:** only non-ack emoji on the bot's own messages wake a tick. The ack list is 👍 ❤️ ✅ 🙏 👌 🎉 😄 😊.
+- **LLM:** `ternary-bonsai-2.5-27b` (`chat`) via llama-swap. `LLM_REASONING_EFFORT`: live runs `low`, default `none`.
+- **Verification:**
+  - 62 offline unit tests.
+  - 10 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01, with both `none` and `low`.
+  - Live on Discord since 2026-12-01: replies, follow-ups and reaction handling seen.
+
 ## Context
 - Goal: a Discord agent that behaves like Meta's Muse. It does not answer every message by reflex. It reads the chat through a tool and decides whether to reply, react, or stay quiet. It uses Discord-native expression: reactions, code blocks, markdown, embeds, replies.
 - Decisions so far: Rust; a local OpenAI-compatible LLM (`http://127.0.0.1:8888/v1`); built-in tools instead of a separate MCP server; all four loop ideas (agent loop, self-paced tick, reflection loop, Ralph-style stateless iterations with state kept in the DB).
@@ -108,3 +133,21 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
 - Dry runs on 2026-12-01 (`~/share/out/discord-agent/20261201-092409/`): `dryrun-reaction-question` (❓ on "`Arc<Mutex<T>>` で共有できます") got a fuller explanation with a code example, `reply_to` the bot's own message 500; the 7 earlier cases behaved as before.
 - Mentions are never met with silence (live 2026-12-01: "DBには…" with `mentions_me` ended in `done`, a bare mention got `ignore`). The prompt now says: on `mentions_me` (DMs count, the Handler sets it for them) always reply or react; if you cannot see the information, say so honestly; a bare mention gets a short "what do you need?". Code guard in `Turn`: once `read_chat` returned a mentioned message and no `send_message`/`add_reaction` went through, the first `done`/`ignore` gets `{"error":"you were mentioned: reply or react before ending"}` and the first empty reply gets that text as a user message; the second attempt ends the turn (`max_steps` still caps it). Logged at info as `mention guard`.
 - Dry runs on 2026-12-01 (`~/share/out/discord-agent/20261201-003643/`): `dryrun-mention-unanswerable` replied that it cannot see the DB from here; `dryrun-mention-bare` replied "何かお手伝いできることはありますか？". The guard fired in none of the 10 cases (the prompt alone sufficed); the 8 earlier cases behaved as before.
+
+## Revision 2026-12-01: reasoning effort
+- `LLM_REASONING_EFFORT` env (default `none`). The model template accepts `none | low | medium | xhigh`; `high` returns HTTP 500.
+- Compared on all 10 fixtures, one run each (`~/share/out/discord-agent/20261201-103554-reasoning/{none,low}/`): identical decisions in every case. Average tick 8.9 s (none) vs 16.7 s (low). `low` gives longer, more thorough answers, but still made a factual slip (a nonexistent `split_lines()`). The guard fired in neither run. The live bot was switched to `low` at the user's request.
+
+## Backlog (not started)
+- **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it.
+- **Git remote:** none yet; nothing has been pushed.
+- **New tools:** answer questions about the bot's own DB/state; web search (requested by the server owner).
+- **Answer accuracy:** the 27B model still names nonexistent APIs. Options: a larger model for answers, a search tool, or a review step.
+- **Reflection input:** `ignore` reasons only go to the log; storing them would give reflection more to work with.
+- **Cross-channel:** a `crosspost` tool and per-channel summaries, once the prompts get too long.
+- **Known limits:**
+  - `context` order has second precision; bot messages carry the tick's start time.
+  - A reaction that is removed and re-added after being seen does not wake the bot again.
+  - Bot messages in `context` have no `reply_to`.
+  - `cargo fmt` has never been applied. There is no rustfmt config, and the diff is large.
+- **Previously deferred:** exposing the tools over MCP (rmcp stdio); slash commands, voice, image generation.

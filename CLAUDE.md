@@ -2,7 +2,7 @@
 
 Muse-style autonomous Discord agent in Rust. It does not auto-reply: each tick the
 LLM calls `read_chat` and decides to reply / react / ignore / sleep via tools.
-Design and TDD order: see `docs/PLAN.md`.
+Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
 
 ## Environment
 - Dev shell: `nix develop` (or `direnv allow` once). TDD loop: `cargo watch -x test`.
@@ -18,8 +18,19 @@ Design and TDD order: see `docs/PLAN.md`.
 
 ## LLM
 - Local llama-swap, OpenAI-compatible: `http://127.0.0.1:8888/v1`.
-- Model `ternary-bonsai-2.5-27b`, send `reasoning_effort: "none"`.
+- Model `ternary-bonsai-2.5-27b` (alias `chat`; `.env` uses `LLM_MODEL=chat`).
+- `LLM_REASONING_EFFORT` (default `none`) is sent as `reasoning_effort`. The model's
+  template accepts `none | low | medium | xhigh`; `high` returns HTTP 500. Omitting it
+  means `xhigh` (thinking on).
+- Live bot runs with `low` since 2026-12-01. Measured that day on all 10 fixtures
+  (one run each): identical decisions for none and low, avg tick 8.9 s vs 16.7 s;
+  both still make occasional factual slips (e.g. nonexistent Rust APIs).
 - Measured 2026-11-30: tool calling works (celebration message -> `add_reaction(🎉)`,
   ~3 s, 406 prompt tokens, ~27 tok/s).
 - Dry run (real LLM, no Discord): `cargo run -- --dry-run fixtures/dryrun-<case>.json`
-  prints the tool calls of one tick.
+  prints the tool calls of one tick. Re-run all fixtures after any prompt/tool change
+  and write outputs to `~/share/out/discord-agent/<YYYYMMDD-HHMMSS>/<case>.out`.
+
+## Docs
+- `README.md`: setup and operation. `docs/PLAN.md`: current spec summary at the top,
+  revision history, backlog at the end. Append a revision note when behaviour changes.
