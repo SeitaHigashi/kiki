@@ -57,12 +57,13 @@ pub struct OpenAiLlm {
     client: reqwest::Client,
     base_url: String,
     model: String,
+    reasoning_effort: String,
 }
 
 impl OpenAiLlm {
-    pub fn new(base_url: &str, model: &str) -> Result<Self> {
+    pub fn new(base_url: &str, model: &str, reasoning_effort: &str) -> Result<Self> {
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
-        Ok(Self { client, base_url: base_url.trim_end_matches('/').into(), model: model.into() })
+        Ok(Self { client, base_url: base_url.trim_end_matches('/').into(), model: model.into(), reasoning_effort: reasoning_effort.into() })
     }
 
     fn body(&self, messages: &[Message], tools: &[Value]) -> Value {
@@ -70,7 +71,7 @@ impl OpenAiLlm {
             "model": self.model,
             "messages": messages,
             "tools": tools,
-            "reasoning_effort": "none",
+            "reasoning_effort": self.reasoning_effort,
         })
     }
 }
@@ -107,8 +108,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reasoning_effort_is_configurable() {
+        let llm = OpenAiLlm::new("http://x/v1", "m", "low").unwrap();
+        assert_eq!(llm.body(&[], &[])["reasoning_effort"], "low");
+    }
+
+    #[test]
     fn request_disables_reasoning_and_parses_tool_calls() {
-        let llm = OpenAiLlm::new("http://x/v1/", "m").unwrap();
+        let llm = OpenAiLlm::new("http://x/v1/", "m", "none").unwrap();
         let body = llm.body(&[Message::new("user", "hi")], &[]);
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["model"], "m");
