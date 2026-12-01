@@ -260,12 +260,14 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
 ) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
-    let mut last = "";
-    let mut status = |text: &'static str| {
+    let mut last = String::new();
+    let mut status = |text: &str| {
         if text != last && set_status(&shard, text) {
-            last = text;
+            last = text.to_string();
         }
     };
+    // idle status text; carries the latest tick's `idle_thought`
+    let mut idle = String::from("待機中");
     loop {
         let (now, now_ms) = (Instant::now(), unix_ms());
         let wakes = agent.wake_times().unwrap_or_default();
@@ -298,8 +300,14 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
                     None
                 };
                 match result {
-                    Some(Ok(o)) => tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), scheduled = mine.len(), "tick finished"),
-                    Some(Err(e)) => tracing::error!(channel = ch, error = %e, "tick failed"),
+                    Some(Ok(o)) => {
+                        tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), scheduled = mine.len(), "tick finished");
+                        idle = o.idle_thought().map_or_else(|| "待機中".into(), |t| format!("待機中（{t}）"));
+                    }
+                    Some(Err(e)) => {
+                        tracing::error!(channel = ch, error = %e, "tick failed");
+                        idle = "待機中".into();
+                    }
                     None => {}
                 }
             }
@@ -322,7 +330,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
         for w in wakes.iter().map(|&(_, w)| w).chain(sched) {
             next = next.min(now + Duration::from_millis((w - now_ms).max(0) as u64));
         }
-        status("待機中");
+        status(&idle);
         tokio::select! {
             _ = notify.notified() => {}
             _ = tokio::time::sleep_until(next.into()) => {}
