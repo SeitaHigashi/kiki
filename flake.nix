@@ -17,33 +17,42 @@
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" "clippy" "rustfmt" ];
         };
+        # Sandbox (src/agent/tools/sandbox.rs): the only programs the workspace tools can run,
+        # and their closure, the only host paths bound into the bubblewrap sandbox.
+        sandboxTools = pkgs.buildEnv { name = "kiki-sandbox-tools"; paths = [ pkgs.busybox ]; };
+        sandboxEnv = {
+          KIKI_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          KIKI_SANDBOX_TOOLS = "${sandboxTools}";
+          KIKI_SANDBOX_CLOSURE = "${pkgs.closureInfo { rootPaths = [ sandboxTools ]; }}/store-paths";
+        };
       in
       {
         # Unit tests are offline (fakes + in-memory SQLite), so the sandboxed build runs them.
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+        packages.default = pkgs.rustPlatform.buildRustPackage ({
           pname = "kiki";
           version = "0.1.0";
           src = ./.;
           # cargoHash (fetchCargoVendor) instead of cargoLock.lockFile: importCargoLock
           # fetches crates one by one and has hit sporadic crates.io 403s (see shirube).
-          cargoHash = "sha256-W1B29Vav4x13oeFs4bySh8kmeOinY2Wj4uX1GFraSAA=";
+          cargoHash = "sha256-wm2no7Nfx8iyU37Mbmn6+y3MtvpX/ix/dKXQjOYpohg=";
           doCheck = true;
           # nixpkgs' cargoSetupHook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
           # rusqlite's `bundled` feature and links a system libsqlite3 we don't provide.
           dontCargoUseSystemLibs = true;
           meta.mainProgram = "kiki";
-        };
+          # Baked in via option_env!; the store paths stay in the runtime closure.
+        } // sandboxEnv);
 
         # `nix flake check` = build + tests.
         checks.default = self.packages.${system}.default;
 
-        devShells.default = pkgs.mkShell {
+        devShells.default = pkgs.mkShell (sandboxEnv // {
           packages = [
             rustToolchain
             pkgs.cargo-watch # TDD loop: cargo watch -x test
             pkgs.cargo-nextest
             pkgs.sqlite # inspect the agent DB by hand
           ];
-        };
+        });
       });
 }

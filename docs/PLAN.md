@@ -12,6 +12,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `schedule`, `list_schedules`, `cancel_schedule`: persistent per-channel schedules (see below).
   - `update_notes`: reflection only.
+  - `list_files`, `read_file`: read-only workspace in a bubblewrap sandbox; only with `SANDBOX_ENABLE=1` (see the sandbox revision).
 - **Time:** the tick message carries `Current time: YYYY-MM-DD (Ddd) HH:MM (UTC+09:00)`. Local time is a fixed UTC offset, `TZ_OFFSET_HOURS` (default 9, no DST).
 - **Schedules:** rows in the SQLite table `schedules` (`next_at` unix ms, `repeat` none | daily | weekly). `run_ticks` treats a due schedule like a due channel and runs `scheduled_tick`: it advances the schedule first (one-shot deleted, recurring moved to the next future slot), then runs a turn that must post. A schedule missed while the process was down fires once, late, on the next start.
 - **Rails in code:**
@@ -27,8 +28,8 @@ This section summarises the system as it runs today. The sections after it are t
 - **Reactions:** only non-ack emoji on the bot's own messages wake a tick. The ack list is 👍 ❤️ ✅ 🙏 👌 🎉 😄 😊.
 - **LLM:** `ternary-bonsai-2.5-27b` (`chat`) via llama-swap. `LLM_REASONING_EFFORT`: live runs `low`, default `none`.
 - **Verification:**
-  - 80 offline unit tests.
-  - 13 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01 with `low` (the first 10 also with `none`).
+  - 89 offline unit tests, plus 2 `#[ignore]` escape/limit tests against real bubblewrap (`cargo test sandbox -- --ignored`, pass 2026-12-02).
+  - 16 dry-run fixtures against the real LLM: all expected decisions on 2026-12-02 with `low` (`~/share/out/kiki/20261201-235521/`; the first 10 also with `none` on 2026-12-01).
   - Live on Discord since 2026-12-01: replies, follow-ups and reaction handling seen.
 
 ## Context
@@ -191,7 +192,19 @@ The tick `done` tool takes a required `idle_thought` (one short Japanese line). 
 ## Revision 2026-12-01: project renamed to kiki (聴)
 Crate, binary, flake `pname`/`mainProgram`, default `DB_PATH` (`kiki.db`), User-Agent and the dry-run output dir (`~/share/out/kiki/`) now use `kiki`. Paths in older revision notes keep their original `discord-agent` names because those runs were written there. The live `.env` sets `DB_PATH` explicitly, so the existing database is unaffected. The systemd unit (`/etc/nixos/modules/discord-agent.nix`) still runs `bin/discord-agent` and must switch to `bin/kiki` before this lands on `main`.
 
+## Revision 2026-12-01: sandboxed workspace, stage 1 (read-only)
+kiki runs as the main user, with full `$HOME` and the Discord token in reach, and anyone in an allowed channel can prompt-inject it. So file access is isolated by the OS, not by path checks in Rust: every operation is a bubblewrap child, and the kiki process never opens workspace paths.
+- Feasibility measured on the host (no sudo): unprivileged user namespaces work; inside, `/` holds only `dev nix proc tmp work`, `.env` is not visible, `127.0.0.1:8888` is unreachable.
+- bwrap: `--unshare-all --die-with-parent --new-session --clearenv --cap-drop ALL`; read-only binds of the tool closure (Nix `closureInfo` of a busybox `buildEnv`, not all of `/nix/store`) and of the workspace at `/work`; `--tmpfs /tmp --proc /proc --dev /dev`; PATH = the tools' `bin`. No shell on the host side; argv only.
+- Limits: 20 s wall clock (bwrap killed, its pid namespace dies with it), 64 KiB kept per stream (the rest drained so the child never blocks), 4000 chars returned.
+- Tools: `list_files(path?)` (`find -maxdepth 2`), `read_file(path, start_line?)` (`sed -n`, 200 lines, `next_start_line`). Paths must be relative without `..` (defense in depth; the mount namespace is the boundary). Contents are marked untrusted data.
+- Off by default (`SANDBOX_ENABLE=1`), fails closed (missing bwrap/closure or a failing probe → tools hidden, `sandbox disabled` in the log). A short workspace paragraph joins the system prompt only when on.
+- Dry-run fixtures can carry `workspace: {name: content}`, which turns the sandbox on for that run with a fresh temp folder (`dryrun-sandbox-read`).
+- Measured 2026-12-02 (`low`): `dryrun-sandbox-read` → `list_files`, `read_file`, correct reply. The other 15 fixtures with `SANDBOX_ENABLE=1` and an empty workspace (`~/share/out/kiki/20261202-000202-sandbox-on/`): same decisions as with it off; only `mention-unanswerable` added one `list_files` before saying it cannot see the data.
+- Next stages, each measured before the following one: (2) writable workspace + `write_file` + a size cap; (3) `run_command` with a larger tool closure and `systemd-run --user --scope` memory/task/CPU limits; (4) network allowlist through a proxy outside the sandbox (kiki-side CONNECT proxy on a unix socket, host allowlist plus the `is_public_ip` check from `web_fetch`), keeping `--unshare-net`. Optional: harden the systemd unit itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace).
+
 ## Backlog (not started)
+- **Sandbox stages 2-4:** see the sandbox revision above.
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
 - **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.
 - **Git remote:** none yet; nothing has been pushed.
