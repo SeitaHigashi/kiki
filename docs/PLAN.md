@@ -10,19 +10,24 @@ This section summarises the system as it runs today. The sections after it are t
   - `read_history`: older messages fetched through the Discord API.
   - `send_message`: 2000-char split with code fences kept balanced; optional embed.
   - `add_reaction`, `ignore`, `sleep`, `done`.
+  - `schedule`, `list_schedules`, `cancel_schedule`: persistent per-channel schedules (see below).
   - `update_notes`: reflection only.
+- **Time:** the tick message carries `Current time: YYYY-MM-DD (Ddd) HH:MM (UTC+09:00)`. Local time is a fixed UTC offset, `TZ_OFFSET_HOURS` (default 9, no DST).
+- **Schedules:** rows in the SQLite table `schedules` (`next_at` unix ms, `repeat` none | daily | weekly). `run_ticks` treats a due schedule like a due channel and runs `scheduled_tick`: it advances the schedule first (one-shot deleted, recurring moved to the next future slot), then runs a turn that must post. A schedule missed while the process was down fires once, late, on the next start.
 - **Rails in code:**
   - channel allowlist
   - writes only to the current channel
   - 3 messages / 60 s per channel
   - stale guard: refuses one send when new messages arrived after `read_chat`
   - mention guard: refuses one attempt to end a turn without a reply or reaction after a mention
+  - schedule guard: refuses one attempt to end a scheduled turn without `send_message` (shares the once-only refusal with the mention guard)
+  - schedules: current channel only, at most 20 per channel, prompt at most 1000 chars, no past times
   - bot-authored messages are ignored
 - **Reactions:** only non-ack emoji on the bot's own messages wake a tick. The ack list is 👍 ❤️ ✅ 🙏 👌 🎉 😄 😊.
 - **LLM:** `ternary-bonsai-2.5-27b` (`chat`) via llama-swap. `LLM_REASONING_EFFORT`: live runs `low`, default `none`.
 - **Verification:**
-  - 62 offline unit tests.
-  - 10 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01, with both `none` and `low`.
+  - 79 offline unit tests.
+  - 12 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01 with `low` (the first 10 also with `none`).
   - Live on Discord since 2026-12-01: replies, follow-ups and reaction handling seen.
 
 ## Context
@@ -138,8 +143,25 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
 - `LLM_REASONING_EFFORT` env (default `none`). The model template accepts `none | low | medium | xhigh`; `high` returns HTTP 500.
 - Compared on all 10 fixtures, one run each (`~/share/out/discord-agent/20261201-103554-reasoning/{none,low}/`): identical decisions in every case. Average tick 8.9 s (none) vs 16.7 s (low). `low` gives longer, more thorough answers, but still made a factual slip (a nonexistent `split_lines()`). The guard fired in neither run. The live bot was switched to `low` at the user's request.
 
+## Revision 2026-12-01: persistent schedules
+- Requested: cron-like automation, both recurring posts ("every Monday 9:00, post a weekly summary") and one-shot reminders ("remind me in 3 days"), surviving restarts. Created from chat by the LLM; users can list and cancel.
+- New table `schedules (id, channel_id, prompt, next_at, repeat, created_by, created_at)`, `CREATE TABLE IF NOT EXISTS`, so old DBs open unchanged. `created_by` is "name <@id>" of the newest message in the channel when `schedule` was called (the model never sees author ids, so it cannot write them itself).
+- Tools (tick only): `schedule(prompt, at? "YYYY-MM-DD HH:MM" local | in_minutes?, repeat?)` returns the id and the resolved local time; `list_schedules()`; `cancel_schedule(id)`. Exactly one of `at` / `in_minutes`; past times, bad formats, unknown `repeat`, more than 20 per channel and prompts over 1000 chars are rejected. Weekly keeps the weekday of the first `at`. No cron syntax; add the `cron` crate if monthly or odd patterns are wanted.
+- Time: `chrono` (std only) parses and formats at the fixed offset `TZ_OFFSET_HOURS` (default 9). Every tick message now has the current local time; the `xchan-reference` reply started naming the date ("木曜（12/3）").
+- Firing: each `run_ticks` iteration adds channels with due schedules to the due list and wakes for the earliest `next_at`. `Agent::scheduled_tick` advances first (at-most-once: a failing turn does not refire), then runs a turn whose user message lists `#id set by <name> <@id>, due <time>[, late by N min]: <prompt>`; late means more than 60 s past `next_at`. `Turn::must_post` refuses the first end without `send_message` (logged as `schedule guard`).
+- `run_loop` now takes a prepared `Turn` (clippy's argument limit).
+- Dry-run fixtures accept `"now": "YYYY-MM-DD HH:MM"` (local) to pin the clock, and the dry run prints stored schedules. New fixtures `dryrun-schedule-remind` and `dryrun-schedule-weekly`.
+- Dry runs with `low` on 2026-12-01. In the first run (`~/share/out/discord-agent/20261201-121939/`) both schedule cases resolved the right time, but the model wrote the bot's own `<@999>` into the stored prompt as alice's id. The prompt and the tool description now say not to put mentions in `prompt`. In the second run (`~/share/out/discord-agent/20261201-122340/`): remind → `schedule(at=2026-12-04 14:03)` plus a reply naming that time; weekly → `schedule(at=2026-12-07 09:00, repeat=weekly)` plus a reply. The 10 earlier cases kept their decisions in both runs, and no guard fired.
+- Follow-up after the first live test (`~/share/out/discord-agent/20261201-123629-live-schedules/bot.log`): the user asked "2分後にテストリマインドして" at 03:39:36Z. A reflection (03:39:20–03:41:25) blocked the serial worker, the tick ran at 03:41:32, and `in_minutes=2` counted from then, so the reminder came at 03:43:35Z, about 4 min after the request. Two changes followed:
+  - `in_minutes` now counts from `created_at` of the newest message `read_chat` returned in the turn (`Turn.request`; the turn start if none). If that time has already passed, the schedule fires 5 s after now instead of being rejected. `at` in the past is still rejected. `created_by` comes from the same message.
+  - `schedule` and `cancel_schedule` post a fixed-format confirmation themselves through `DiscordOut::send`, replying to the request message: `⏰ スケジュール登録 #<id>: <local time> (1回|毎日|毎週)` with `> <prompt>` (first 100 chars, newlines flattened) on the next line, and `🗑️ スケジュール削除 #<id>`. Each confirmation is recorded in `bot_messages` and counts as the turn's post/response, so it satisfies the mention and schedule guards. It bypasses the 3/60 s rate limiter so the model's own sends cannot starve it; the 20-per-channel limit and `max_steps` bound it. A failed send is returned to the model as `confirmation_error`, and the schedule is kept. The prompt and tool descriptions say not to repeat the time or details.
+  - Dry runs with `low` (`~/share/out/discord-agent/20261201-124658-confirm/`, 4 fixtures). Remind: `schedule(in_minutes=4320)` then `done`, stored at 12-04 14:01; the fixture request is 120 s before `now`, so this is the request time + 3 days. Weekly: `schedule(at=2026-12-07 09:00, repeat=weekly)` then `done`. Both confirmations appear in the `.log` as `[dry-run] send_message`. Mention and smalltalk are unchanged (reply and `ignore`).
+- Confirmations are sent as an embed (content empty) titled `⚙️ システム通知（自動投稿・エージェントの発言ではありません）` (`SYSTEM_NOTICE_HEADER`), colour 0x99AAB5, with the text as its description, so Discord readers can tell them from the agent. `bot_messages` stores the title + newline + text, so `context` and reflection show the same distinction. Requested by the user after the live test; the first try (a `-# ` subtext header line in plain content) was replaced at their request.
+- Not verified yet: a scheduled turn actually firing against the real LLM (no dry-run path for it) and the live checks (a 2-minute reminder; a reminder missed while the bot was stopped fires once, late, after restart).
+
 ## Backlog (not started)
-- **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it.
+- **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
+- **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.
 - **Git remote:** none yet; nothing has been pushed.
 - **New tools:** answer questions about the bot's own DB/state; web search (requested by the server owner).
 - **Answer accuracy:** the 27B model still names nonexistent APIs. Options: a larger model for answers, a search tool, or a review step.

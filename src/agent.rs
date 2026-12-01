@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use crate::llm::FunctionCall;
 use crate::llm::{Llm, Message, ToolCall};
 use crate::split::split_message;
-use crate::store::{group_bursts, Msg, Store};
+use crate::store::{group_bursts, Msg, Schedule, Store};
 use crate::timing::RateLimiter;
 
 const DISCORD_MAX_CHARS: usize = 2000;
@@ -29,6 +30,31 @@ const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
 const MENTION_REFUSAL: &str = "you were mentioned: reply or react before ending";
+const SCHEDULE_REFUSAL: &str = "this is a scheduled task: post the result with send_message before ending";
+const MAX_SCHEDULES_PER_CHANNEL: usize = 20;
+const MAX_SCHEDULE_PROMPT_CHARS: usize = 1000;
+const LATE_AFTER_MS: i64 = 60_000;
+/// A relative schedule whose time already passed (long backlog) fires this soon instead.
+const OVERDUE_DELAY_MS: i64 = 5_000;
+const NOTICE_PROMPT_CHARS: usize = 100;
+
+/// Fixed offset (no DST). Panics outside -23..=23 h; `main` validates TZ_OFFSET_HOURS.
+fn tz(offset_h: i32) -> FixedOffset {
+    FixedOffset::east_opt(offset_h * 3600).expect("UTC offset out of range")
+}
+
+/// "YYYY-MM-DD HH:MM" in local time -> unix ms.
+pub fn parse_local(s: &str, offset_h: i32) -> Option<i64> {
+    let naive = NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M").ok()?;
+    Some(tz(offset_h).from_local_datetime(&naive).single()?.timestamp_millis())
+}
+
+/// unix ms -> "2026-12-01 (Tue) 14:03 (UTC+09:00)".
+pub fn fmt_local(ms: i64, offset_h: i32) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&tz(offset_h)).format("%Y-%m-%d (%a) %H:%M (UTC%:z)").to_string())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EndReason {
@@ -43,6 +69,11 @@ pub struct Outcome {
     /// (tool name, raw arguments) in call order.
     pub calls: Vec<(String, String)>,
 }
+
+/// Title of every code-posted notice embed (also prefixed to the stored text), so nobody takes it for the agent speaking.
+pub const SYSTEM_NOTICE_HEADER: &str = "⚙️ システム通知（自動投稿・エージェントの発言ではありません）";
+/// Discord blurple-grey; keeps notices visually apart from the agent's own embeds.
+const SYSTEM_NOTICE_COLOR: u32 = 0x99AAB5;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Embed {
@@ -79,25 +110,40 @@ pub struct Turn {
     stale_refused: HashSet<u64>,
     /// read_chat returned a message that mentions the bot (DMs count as mentions).
     mentioned: bool,
+    /// Newest message read_chat returned this turn: the request a `schedule` answers.
+    request: Option<Msg>,
     /// A send_message or add_reaction went through this turn.
     responded: bool,
+    /// A send_message went through this turn.
+    sent: bool,
+    /// Scheduled turn: ending without a send_message is refused once.
+    pub must_post: bool,
     end_refused: bool,
 }
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
         Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new(),
-               mentioned: false, responded: false, end_refused: false }
+               mentioned: false, request: None, responded: false, sent: false, must_post: false, end_refused: false }
     }
 
-    /// Ending with an unanswered mention is refused once; the second attempt goes through.
-    fn refuse_end(&mut self) -> bool {
-        let refuse = self.mentioned && !self.responded && !self.end_refused;
-        if refuse {
-            self.end_refused = true;
-            tracing::info!("mention guard: refused ending without reply or reaction");
+    /// Ending a scheduled turn without a post, or with an unanswered mention, is refused
+    /// once (returns the refusal); the second attempt goes through.
+    fn refuse_end(&mut self) -> Option<&'static str> {
+        if self.end_refused {
+            return None;
         }
-        refuse
+        let why = if self.must_post && !self.sent {
+            tracing::info!("schedule guard: refused ending without send_message");
+            SCHEDULE_REFUSAL
+        } else if self.mentioned && !self.responded {
+            tracing::info!("mention guard: refused ending without reply or reaction");
+            MENTION_REFUSAL
+        } else {
+            return None;
+        };
+        self.end_refused = true;
+        Some(why)
     }
 }
 
@@ -169,6 +215,23 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
                 json!({"seconds": {"type": "integer"}}),
                 &["seconds"],
             ),
+            tool(
+                "schedule",
+                "Schedule a task in the current channel: at that time you get a turn with `prompt` as the task and must post \
+                 the result. Use for reminders (\"remind me in 3 days\") and recurring posts (\"every Monday 9:00\"). \
+                 Give exactly one of `at` (local time \"YYYY-MM-DD HH:MM\") or `in_minutes`. `repeat`: none (default), \
+                 daily, or weekly (same weekday and time as `at`). `in_minutes` counts from the request message, not from now. \
+                 A confirmation with the id and the resolved time is posted to the channel automatically: do not repeat it.",
+                json!({
+                    "prompt": {"type": "string", "description": "what to do or say then, self-contained; no <@…> mentions (the asker is recorded automatically)"},
+                    "at": {"type": "string", "description": "local time \"YYYY-MM-DD HH:MM\""},
+                    "in_minutes": {"type": "integer"},
+                    "repeat": {"type": "string", "enum": ["none", "daily", "weekly"]},
+                }),
+                &["prompt"],
+            ),
+            tool("list_schedules", "List this channel's scheduled tasks.", json!({}), &[]),
+            tool("cancel_schedule", "Cancel one of this channel's scheduled tasks by id. A confirmation is posted automatically.", json!({"id": id("schedule id")}), &["id"]),
             tool("done", "End the turn. If a message mentions you (mentions_me), reply or react to it first.", json!({}), &[]),
         ],
         Mode::Reflection => vec![
@@ -244,12 +307,14 @@ pub struct Agent<L, D> {
     pub store: Arc<Mutex<Store>>,
     pub allowed: Vec<u64>,
     pub max_steps: usize,
+    /// Local time zone as a fixed UTC offset in hours (TZ_OFFSET_HOURS).
+    pub tz_offset_h: i32,
     limiter: RateLimiter,
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 8, limiter: RateLimiter::default() }
+        Self { llm, discord, store, allowed, max_steps: 8, tz_offset_h: 9, limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -283,34 +348,55 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let (unread, reactions) = self.db(|s| Ok((s.unread_count(Some(channel))?, s.pending_reaction_count(channel)?)))?;
         let extra = if reactions > 0 { format!(" and {reactions} new reactions to your messages") } else { String::new() };
         let user = format!(
-            "New turn for channel {channel}. There are {} unread messages{extra} in channel {channel}. \
+            "New turn for channel {channel}. Current time: {}. There are {} unread messages{extra} in channel {channel}. \
              Call read_chat, then decide: reply, react, or ignore.",
+            fmt_local(now_ms, self.tz_offset_h),
             unread - reactions
         );
         let system = self.system_prompt(channel)?;
-        self.run_loop(Mode::Tick, Some(channel), system, user, now, now_ms).await
+        self.run_loop(Turn::new(Mode::Tick, Some(channel), now, now_ms), system, user).await
+    }
+
+    /// A turn that runs due schedules of `channel`. They are advanced first, so a failing
+    /// turn cannot refire them forever (at-most-once).
+    pub async fn scheduled_tick(&mut self, channel: u64, due: &[Schedule], now: Instant, now_ms: i64) -> Result<Outcome> {
+        let mut tasks = String::new();
+        for s in due {
+            self.db(|st| st.advance_schedule(s.id, now_ms))?;
+            let late = now_ms - s.next_at;
+            let late = if late > LATE_AFTER_MS { format!(", late by {} min (the bot was down)", late / 60_000) } else { String::new() };
+            tasks.push_str(&format!(
+                "- #{} set by {}, due {}{late}: {}\n",
+                s.id,
+                s.created_by,
+                fmt_local(s.next_at, self.tz_offset_h),
+                s.prompt
+            ));
+        }
+        let unread = self.db(|s| s.unread_count(Some(channel)))?;
+        let user = format!(
+            "Scheduled turn for channel {channel}. Current time: {}.\nScheduled task(s) due now:\n{tasks}\
+             Do the task(s) and post the result in this channel with send_message. \
+             There are also {unread} unread messages in channel {channel}: call read_chat first.",
+            fmt_local(now_ms, self.tz_offset_h)
+        );
+        let system = self.system_prompt(channel)?;
+        let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
+        t.must_post = true;
+        self.run_loop(t, system, user).await
     }
 
     /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
-    pub async fn run_loop(
-        &mut self,
-        mode: Mode,
-        channel: Option<u64>,
-        system: String,
-        user: String,
-        now: Instant,
-        now_ms: i64,
-    ) -> Result<Outcome> {
-        let tools = tool_schemas(mode);
+    pub async fn run_loop(&mut self, mut t: Turn, system: String, user: String) -> Result<Outcome> {
+        let tools = tool_schemas(t.mode);
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
-        let mut t = Turn::new(mode, channel, now, now_ms);
         for _ in 0..self.max_steps {
             let reply = self.llm.chat(&msgs, &tools).await?;
             let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
             msgs.push(reply);
             if calls.is_empty() {
-                if t.refuse_end() {
-                    msgs.push(Message::new("user", MENTION_REFUSAL));
+                if let Some(why) = t.refuse_end() {
+                    msgs.push(Message::new("user", why));
                     continue;
                 }
                 return Ok(Outcome { end: EndReason::NoToolCall, calls: t.calls });
@@ -378,7 +464,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "Your current notes:\n{}\n\nYour recent messages and how people responded:\n\n{report}",
             notes.as_deref().unwrap_or("(none)")
         );
-        let outcome = self.run_loop(Mode::Reflection, None, REFLECTION_PROMPT.into(), user, now, now_ms).await?;
+        let outcome = self.run_loop(Turn::new(Mode::Reflection, None, now, now_ms), REFLECTION_PROMPT.into(), user).await?;
         self.db(|s| s.set_kv("last_reflection_at", &now_ms.to_string()))?;
         Ok(outcome)
     }
@@ -400,6 +486,27 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             Some(cur) if cur == ch => Ok(ch),
             Some(cur) => bail!("you can only write to the current channel {cur}"),
             None => bail!("no current channel in this turn"),
+        }
+    }
+
+    /// Code-written confirmation, replying to the turn's request message. Bypasses the
+    /// rate limiter (bounded by the schedule rails and max_steps) so the model's own sends
+    /// cannot starve it. Marks the turn as having posted; the outcome goes into `v`.
+    async fn notice(&mut self, t: &mut Turn, ch: u64, content: &str, v: &mut Value) {
+        let embed = Embed { title: Some(SYSTEM_NOTICE_HEADER.into()), description: Some(content.into()), color: Some(SYSTEM_NOTICE_COLOR) };
+        // stored with the header so `context` and reflection show it is not the agent speaking
+        let content = &format!("{SYSTEM_NOTICE_HEADER}\n{content}");
+        let reply_to = t.request.as_ref().map(|m| m.id);
+        match self.discord.send(ch, "", reply_to, Some(&embed)).await {
+            Ok(id) => {
+                t.responded = true;
+                t.sent = true;
+                if let Err(e) = self.db(|s| s.record_bot_message(id, ch, content, t.now_ms)) {
+                    tracing::error!(error = %e, "recording confirmation failed");
+                }
+                v["confirmation_posted"] = true.into();
+            }
+            Err(e) => v["confirmation_error"] = e.to_string().into(),
         }
     }
 
@@ -446,6 +553,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     }
                     let msgs = s.unread(Some(cur), limit)?;
                     t.mentioned |= msgs.iter().any(|m| m.mentions_me);
+                    if let Some(m) = msgs.last() {
+                        t.request = Some(m.clone());
+                    }
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
                     let reactions: Vec<Value> = s
                         .take_pending_reactions(cur)?
@@ -522,6 +632,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     let emb = if i == last { embed.as_ref() } else { None };
                     let id = self.discord.send(ch, chunk, reply, emb).await?;
                     t.responded = true;
+                    t.sent = true;
                     self.db(|s| s.record_bot_message(id, ch, chunk, t.now_ms))?;
                     ids.push(id.to_string());
                 }
@@ -537,8 +648,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 Ok(json!({"ok": true}))
             }
             "ignore" => {
-                if t.refuse_end() {
-                    bail!(MENTION_REFUSAL);
+                if let Some(why) = t.refuse_end() {
+                    bail!(why);
                 }
                 tracing::info!(reason = args["reason"].as_str().unwrap_or(""), "model chose to ignore");
                 t.ended = true;
@@ -550,6 +661,71 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 self.db(|s| s.set_kv(&format!("next_wake_at:{cur}"), &(t.now_ms + secs * 1000).to_string()))?;
                 Ok(json!({"ok": true, "wake_in_seconds": secs}))
             }
+            "schedule" => {
+                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+                let prompt = req_str(&args, "prompt")?.trim();
+                if prompt.is_empty() {
+                    bail!("prompt is empty");
+                }
+                if prompt.chars().count() > MAX_SCHEDULE_PROMPT_CHARS {
+                    bail!("prompt is longer than {MAX_SCHEDULE_PROMPT_CHARS} characters");
+                }
+                let at = args.get("at").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let mins = args.get("in_minutes").filter(|v| !v.is_null());
+                let next_at = match (at, mins) {
+                    (Some(at), None) => parse_local(at, self.tz_offset_h)
+                        .ok_or_else(|| anyhow!("at must be local time \"YYYY-MM-DD HH:MM\", got {at:?}"))?,
+                    (None, Some(m)) => {
+                        let m = m.as_i64().filter(|&m| m > 0).ok_or_else(|| anyhow!("in_minutes must be a positive integer"))?;
+                        let base = t.request.as_ref().map_or(t.now_ms, |r| r.created_at);
+                        (base + m * 60_000).max(t.now_ms + OVERDUE_DELAY_MS)
+                    }
+                    _ => bail!("give exactly one of at or in_minutes"),
+                };
+                if next_at <= t.now_ms {
+                    bail!("{} is in the past (now is {})", fmt_local(next_at, self.tz_offset_h), fmt_local(t.now_ms, self.tz_offset_h));
+                }
+                let repeat = args.get("repeat").and_then(Value::as_str).unwrap_or("none");
+                if !["none", "daily", "weekly"].contains(&repeat) {
+                    bail!("repeat must be none, daily or weekly");
+                }
+                let by = t.request.as_ref().map_or("unknown".into(), |m| format!("{} <@{}>", m.author, m.author_id));
+                let id = self.db(|s| {
+                    if s.list_schedules(cur)?.len() >= MAX_SCHEDULES_PER_CHANNEL {
+                        return Ok(None);
+                    }
+                    s.add_schedule(cur, prompt, next_at, repeat, &by, t.now_ms).map(Some)
+                })?;
+                let id = id.ok_or_else(|| anyhow!("this channel already has {MAX_SCHEDULES_PER_CHANNEL} schedules; cancel one first"))?;
+                let when = fmt_local(next_at, self.tz_offset_h);
+                let kind = match repeat { "daily" => "毎日", "weekly" => "毎週", _ => "1回" };
+                let shown = truncate(&prompt.replace('\n', " "), NOTICE_PROMPT_CHARS);
+                let mut v = json!({"ok": true, "id": id, "at": when, "repeat": repeat});
+                self.notice(t, cur, &format!("⏰ スケジュール登録 #{id}: {when} ({kind})\n> {shown}"), &mut v).await;
+                Ok(v)
+            }
+            "list_schedules" => {
+                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+                let list: Vec<Value> = self
+                    .db(|s| s.list_schedules(cur))?
+                    .into_iter()
+                    .map(|s| {
+                        json!({"id": s.id, "at": fmt_local(s.next_at, self.tz_offset_h), "repeat": s.repeat,
+                               "prompt": s.prompt, "created_by": s.created_by})
+                    })
+                    .collect();
+                Ok(json!({"schedules": list}))
+            }
+            "cancel_schedule" => {
+                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+                let id = req_id(&args, "id")?;
+                if !self.db(|s| s.cancel_schedule(id as i64, cur))? {
+                    bail!("no schedule {id} in this channel");
+                }
+                let mut v = json!({"ok": true});
+                self.notice(t, cur, &format!("🗑️ スケジュール削除 #{id}"), &mut v).await;
+                Ok(v)
+            }
             "update_notes" => {
                 let text = req_str(&args, "text")?;
                 self.db(|s| s.set_kv("notes", text))?;
@@ -557,8 +733,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 Ok(json!({"ok": true}))
             }
             "done" => {
-                if t.refuse_end() {
-                    bail!(MENTION_REFUSAL);
+                if let Some(why) = t.refuse_end() {
+                    bail!(why);
                 }
                 t.ended = true;
                 Ok(json!({"ok": true}))
@@ -1227,5 +1403,295 @@ mod mention_guard_tests {
         assert_eq!(o.end, EndReason::Done);
         assert_eq!(names(&o), ["read_chat", "ignore"]);
         assert_eq!(a.llm.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    /// 2026-12-01 (Tue) 14:03 at UTC+9.
+    const NOW_MS: i64 = 1_796_101_380_000;
+
+    fn turn(mode: Mode) -> Turn {
+        Turn::new(mode, Some(10), Instant::now(), NOW_MS)
+    }
+
+    async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: Value) -> Value {
+        serde_json::from_str(&a.dispatch(t, name, &args.to_string()).await).unwrap()
+    }
+
+    fn err(v: &Value) -> &str {
+        v["error"].as_str().unwrap_or_else(|| panic!("expected error, got {v}"))
+    }
+
+    #[test]
+    fn local_time_parses_and_formats_at_the_offset() {
+        assert_eq!(parse_local("2026-12-01 14:03", 9), Some(NOW_MS));
+        assert_eq!(parse_local(" 2026-12-01 05:03 ", 0), Some(NOW_MS));
+        assert_eq!(fmt_local(NOW_MS, 9), "2026-12-01 (Tue) 14:03 (UTC+09:00)");
+        assert_eq!(fmt_local(NOW_MS, -5), "2026-12-01 (Tue) 00:03 (UTC-05:00)");
+        let monday = parse_local("2026-12-07 09:00", 9).unwrap();
+        assert_eq!(fmt_local(monday, 9), "2026-12-07 (Mon) 09:00 (UTC+09:00)");
+        for bad in ["2026-12-01", "2026-13-01 10:00", "tomorrow 9:00", "2026-12-01T14:03"] {
+            assert_eq!(parse_local(bad, 9), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_resolves_at_or_in_minutes_and_rejects_bad_input() {
+        let mut a = agent(vec![]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, NOW_MS / 1000, "remind me")).unwrap();
+        let mut t = turn(Mode::Tick);
+        run(&mut a, &mut t, "read_chat", json!({})).await;
+
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": "ping alice", "in_minutes": 4320})).await;
+        assert_eq!(v["at"], "2026-12-04 (Fri) 14:03 (UTC+09:00)", "{v}");
+        assert_eq!(v["repeat"], "none");
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": "weekly summary", "at": "2026-12-07 09:00", "repeat": "weekly"})).await;
+        assert_eq!(v["at"], "2026-12-07 (Mon) 09:00 (UTC+09:00)", "{v}");
+
+        let list = a.store.lock().unwrap().list_schedules(10).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].next_at, NOW_MS + 4320 * 60_000);
+        assert_eq!(list[0].created_by, "user7 <@7>");
+        assert_eq!(list[1].repeat, "weekly");
+
+        let both = json!({"prompt": "x", "at": "2026-12-07 09:00", "in_minutes": 5});
+        assert!(err(&run(&mut a, &mut t, "schedule", both).await).contains("exactly one"));
+        assert!(err(&run(&mut a, &mut t, "schedule", json!({"prompt": "x"})).await).contains("exactly one"));
+        let past = json!({"prompt": "x", "at": "2026-12-01 14:00"});
+        assert!(err(&run(&mut a, &mut t, "schedule", past).await).contains("in the past"));
+        assert!(err(&run(&mut a, &mut t, "schedule", json!({"prompt": "x", "in_minutes": 0})).await).contains("positive"));
+        assert!(err(&run(&mut a, &mut t, "schedule", json!({"prompt": "x", "at": "next monday"})).await).contains("YYYY-MM-DD"));
+        let monthly = json!({"prompt": "x", "in_minutes": 5, "repeat": "monthly"});
+        assert!(err(&run(&mut a, &mut t, "schedule", monthly).await).contains("repeat"));
+        let long = json!({"prompt": "x".repeat(1001), "in_minutes": 5});
+        assert!(err(&run(&mut a, &mut t, "schedule", long).await).contains("1000"));
+        assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap().len(), 2, "nothing bad was stored");
+    }
+
+    fn sent(a: &Agent<ScriptedLlm, FakeDiscord>) -> Vec<(Option<u64>, String)> {
+        let calls = a.discord.calls.lock().unwrap();
+        calls.iter().filter_map(|c| match c { Call::Send { reply_to, content, embed, .. } => Some((*reply_to, if content.is_empty() { embed.as_ref().and_then(|e| e.description.clone()).unwrap_or_default() } else { content.clone() })), _ => None }).collect()
+    }
+
+    #[tokio::test]
+    async fn in_minutes_counts_from_the_request_and_overdue_fires_soon() {
+        let mut a = agent(vec![]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, NOW_MS / 1000 - 125, "2分後にリマインドして")).unwrap();
+        let mut t = turn(Mode::Tick);
+        // the tick started 125 s after the request (e.g. a reflection blocked the worker)
+        run(&mut a, &mut t, "read_chat", json!({})).await;
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": "test", "in_minutes": 2})).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let next = a.store.lock().unwrap().list_schedules(10).unwrap()[0].next_at;
+        assert_eq!(next, NOW_MS + 5_000, "2 min after the request is already past: fire right away");
+
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": "test", "in_minutes": 3})).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap()[1].next_at, NOW_MS - 125_000 + 180_000);
+
+        // without read_chat the turn start is the base; `at` in the past is still rejected
+        let mut t2 = turn(Mode::Tick);
+        run(&mut a, &mut t2, "schedule", json!({"prompt": "x", "in_minutes": 10})).await;
+        assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap()[2].next_at, NOW_MS + 600_000);
+        assert!(err(&run(&mut a, &mut t2, "schedule", json!({"prompt": "x", "at": "2026-12-01 14:02"})).await).contains("past"));
+    }
+
+    #[tokio::test]
+    async fn schedule_and_cancel_post_a_confirmation_replying_to_the_request() {
+        let mut a = agent(vec![]);
+        a.store.lock().unwrap().insert_message(&msg(5, 7, NOW_MS / 1000, "毎週月曜9時にまとめて")).unwrap();
+        let mut t = turn(Mode::Tick);
+        run(&mut a, &mut t, "read_chat", json!({})).await;
+        let long = format!("週のまとめ\n{}", "あ".repeat(200));
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": long, "at": "2026-12-07 09:00", "repeat": "weekly"})).await;
+        assert_eq!(v["confirmation_posted"], true, "{v}");
+        let s = sent(&a);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, Some(5));
+        let shown = format!("週のまとめ {}…", "あ".repeat(94));
+        assert_eq!(s[0].1, format!("⏰ スケジュール登録 #1: 2026-12-07 (Mon) 09:00 (UTC+09:00) (毎週)\n> {shown}"));
+        assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap()[0].created_by, "user7 <@7>");
+        // recorded like send_message, so context and reflection see it
+        assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap()[0].2, format!("{SYSTEM_NOTICE_HEADER}\n{}", s[0].1));
+        {
+            let calls = a.discord.calls.lock().unwrap();
+            let Call::Send { content, embed: Some(e), .. } = &calls[0] else { panic!("notice must be an embed: {:?}", calls[0]) };
+            assert!(content.is_empty());
+            assert_eq!((e.title.as_deref(), e.color), (Some(SYSTEM_NOTICE_HEADER), Some(SYSTEM_NOTICE_COLOR)));
+        }
+
+        run(&mut a, &mut t, "schedule", json!({"prompt": "x", "in_minutes": 1})).await;
+        assert!(sent(&a)[1].1.starts_with("⏰ スケジュール登録 #2: 2026-12-01 (Tue) 14:04 (UTC+09:00) (1回)\n> x"), "{:?}", sent(&a));
+        let v = run(&mut a, &mut t, "cancel_schedule", json!({"id": 1})).await;
+        assert_eq!(v["confirmation_posted"], true);
+        assert_eq!(sent(&a)[2], (Some(5), "🗑️ スケジュール削除 #1".to_string()));
+        // a failed schedule posts nothing
+        run(&mut a, &mut t, "schedule", json!({"prompt": "x"})).await;
+        run(&mut a, &mut t, "cancel_schedule", json!({"id": 1})).await;
+        assert_eq!(sent(&a).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn confirmation_is_not_starved_by_the_rate_limit() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        for _ in 0..3 {
+            assert_eq!(run(&mut a, &mut t, "send_message", json!({"channel_id": "10", "content": "x"})).await["ok"], true);
+        }
+        let v = run(&mut a, &mut t, "schedule", json!({"prompt": "x", "in_minutes": 1})).await;
+        assert_eq!(v["confirmation_posted"], true, "{v}");
+        assert_eq!(sent(&a).len(), 4);
+        assert_eq!(sent(&a)[3].0, None, "no request message to reply to");
+    }
+
+    #[tokio::test]
+    async fn confirmation_answers_a_mention() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("schedule", json!({"prompt": "x", "in_minutes": 3}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        a.store.lock().unwrap().insert_message(&Msg { mentions_me: true, ..msg(1, 7, NOW_MS / 1000, "<@999> 3分後に教えて") }).unwrap();
+        let o = a.tick(10, Instant::now(), NOW_MS).await.unwrap();
+        assert_eq!(o.calls.len(), 3, "mention guard does not fire");
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn at_most_20_schedules_per_channel() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        for i in 0..20 {
+            assert_eq!(run(&mut a, &mut t, "schedule", json!({"prompt": "x", "in_minutes": i + 1})).await["ok"], true);
+        }
+        assert!(err(&run(&mut a, &mut t, "schedule", json!({"prompt": "x", "in_minutes": 1})).await).contains("20"));
+        let mut other = Turn::new(Mode::Tick, Some(20), Instant::now(), NOW_MS);
+        a.allowed = vec![10, 20];
+        assert_eq!(run(&mut a, &mut other, "schedule", json!({"prompt": "x", "in_minutes": 1})).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn list_and_cancel_are_scoped_to_the_channel_and_tick_only() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        let mut t = turn(Mode::Tick);
+        let mine = run(&mut a, &mut t, "schedule", json!({"prompt": "mine", "in_minutes": 10})).await["id"].as_i64().unwrap();
+        let mut t20 = Turn::new(Mode::Tick, Some(20), Instant::now(), NOW_MS);
+        let theirs = run(&mut a, &mut t20, "schedule", json!({"prompt": "theirs", "in_minutes": 10})).await["id"].as_i64().unwrap();
+
+        let v = run(&mut a, &mut t, "list_schedules", json!({})).await;
+        let list = v["schedules"].as_array().unwrap();
+        assert_eq!(list.len(), 1, "{v}");
+        assert_eq!((list[0]["id"].as_i64(), list[0]["prompt"].as_str()), (Some(mine), Some("mine")));
+        assert_eq!(list[0]["at"], "2026-12-01 (Tue) 14:13 (UTC+09:00)");
+
+        assert!(err(&run(&mut a, &mut t, "cancel_schedule", json!({"id": theirs})).await).contains("no schedule"));
+        assert_eq!(run(&mut a, &mut t, "cancel_schedule", json!({"id": mine.to_string()})).await["ok"], true);
+        assert!(run(&mut a, &mut t, "list_schedules", json!({})).await["schedules"].as_array().unwrap().is_empty());
+        assert_eq!(a.store.lock().unwrap().list_schedules(20).unwrap().len(), 1);
+
+        let mut r = Turn::new(Mode::Reflection, None, Instant::now(), NOW_MS);
+        for name in ["schedule", "list_schedules", "cancel_schedule"] {
+            assert!(err(&run(&mut a, &mut r, name, json!({})).await).contains("unknown tool"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_prompt_has_the_current_local_time() {
+        let mut a = agent(vec![]);
+        a.tick(10, Instant::now(), NOW_MS).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        let user = reqs[0][1].content.as_deref().unwrap();
+        assert!(user.contains("Current time: 2026-12-01 (Tue) 14:03 (UTC+09:00)."), "{user}");
+    }
+
+    fn due(a: &Agent<ScriptedLlm, FakeDiscord>, at: i64, repeat: &str) -> Vec<Schedule> {
+        let s = a.store.lock().unwrap();
+        s.add_schedule(10, "今週のまとめを投稿", at, repeat, "alice <@7>", 0).unwrap();
+        s.due_schedules(NOW_MS).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scheduled_tick_prompt_names_the_task_and_lateness() {
+        let mut a = agent(vec![]);
+        let d = due(&a, NOW_MS - 3 * 3_600_000, "none");
+        a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        for needle in ["#1 set by alice <@7>", "due 2026-12-01 (Tue) 11:03", "late by 180 min", "今週のまとめを投稿", "send_message"] {
+            assert!(user.contains(needle), "{needle}: {user}");
+        }
+
+        let mut a = agent(vec![]);
+        let d = due(&a, NOW_MS - 30_000, "none");
+        a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        assert!(!user.contains("late"), "30 s is on time: {user}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_tick_without_post_is_refused_once() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        let d = due(&a, NOW_MS, "none");
+        let o = a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(o.calls.len(), 3);
+        let refusal = a.llm.requests.lock().unwrap()[2].last().unwrap().content.clone().unwrap();
+        assert!(refusal.contains(SCHEDULE_REFUSAL), "{refusal}");
+
+        // a reaction is not a post; no tool call is refused too
+        let mut a = agent(vec![Message::new("assistant", "ok"), Message::new("assistant", "ok")]);
+        let d = due(&a, NOW_MS, "none");
+        a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn scheduled_tick_that_posts_ends_normally() {
+        let mut a = agent(vec![
+            reply(vec![call("send_message", json!({"channel_id": "10", "content": "まとめ"}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        let d = due(&a, NOW_MS, "none");
+        let o = a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        assert_eq!(o.calls.len(), 2);
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 2);
+    }
+
+    struct FailingLlm;
+
+    #[async_trait]
+    impl Llm for FailingLlm {
+        async fn chat(&self, _: &[Message], _: &[Value]) -> Result<Message> {
+            bail!("llm down")
+        }
+    }
+
+    #[tokio::test]
+    async fn schedules_are_advanced_before_the_turn_runs() {
+        let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap()));
+        let mut a = Agent::new(FailingLlm, FakeDiscord::default(), store.clone(), vec![10]);
+        let (once, weekly) = {
+            let s = store.lock().unwrap();
+            (s.add_schedule(10, "once", NOW_MS - 1000, "none", "x", 0).unwrap(),
+             s.add_schedule(10, "weekly", NOW_MS - 1000, "weekly", "x", 0).unwrap())
+        };
+        let d = store.lock().unwrap().due_schedules(NOW_MS).unwrap();
+        assert_eq!(d.len(), 2);
+        assert!(a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.is_err());
+        let s = store.lock().unwrap();
+        assert!(s.due_schedules(NOW_MS).unwrap().is_empty(), "a failed turn does not refire");
+        let left = s.list_schedules(10).unwrap();
+        assert_eq!(left.iter().map(|x| x.id).collect::<Vec<_>>(), [weekly]);
+        assert_ne!(once, weekly);
+        assert_eq!(left[0].next_at, NOW_MS - 1000 + 7 * 86_400_000);
     }
 }

@@ -1,0 +1,8 @@
+{
+  "channel_id": 100,
+  "now": "2026-12-01 14:03",
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> 毎週月曜9時に、このチャンネルの今週のまとめを投稿して"}
+  ]
+}

@@ -24,6 +24,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - `LLM_BASE_URL`, `LLM_MODEL`: e.g. `chat`, the llama-swap alias.
    - `LLM_REASONING_EFFORT`: `none` (default) | `low` | `medium` | `xhigh`.
    - `DB_PATH`: the SQLite file, created if missing.
+   - `TZ_OFFSET_HOURS`: local time zone as a fixed UTC offset in hours (default `9`, JST;
+     no DST). Used for the current time shown to the model and for schedule times.
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
 
 ## Run
@@ -42,6 +44,32 @@ NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/discord-agent > "$D/bot.
 - No systemd unit or NixOS module yet; see the backlog in `docs/PLAN.md`. A bot started
   from a shell stops when that shell or session ends.
 
+## Schedules (reminders and recurring posts)
+
+Ask the bot in chat, e.g. `@bot 3日後にリマインドして: 本を返す` or
+`@bot 毎週月曜9時に今週のまとめを投稿して`. The model calls `schedule` (one-shot at a
+local time or in N minutes counted from the request message; `repeat` none, daily or
+weekly). The bot itself (not the model) then posts a confirmation as a reply to the
+request, e.g. `⏰ スケジュール登録 #3: 2026-12-07 (Mon) 09:00 (UTC+09:00) (毎週)` plus the
+quoted prompt; cancelling posts `🗑️ スケジュール削除 #3`. These notices are sent as a grey embed titled
+`⚙️ システム通知（自動投稿・エージェントの発言ではありません）` (`SYSTEM_NOTICE_HEADER`), and stored
+with that title prepended, so readers (and the model, via `context`) can tell them from the agent speaking. If "in N minutes" has already
+passed when the turn runs (a long backlog), it fires a few seconds later.
+`list_schedules` and `cancel_schedule` work on the current channel only. At most 20
+schedules per channel; the prompt is at most 1000 characters.
+
+Schedules live in the `schedules` table of `DB_PATH`, so they survive restarts. When one
+is due, the bot runs a turn in that channel with the stored prompt and must post (it is
+sent back once if it tries to end without `send_message`). The schedule is advanced
+before that turn runs, so a failing turn does not repeat it. Nothing fires while the
+process is down: a schedule missed that way fires once, late, on the next start (the
+model is told how late), and a recurring one then moves to its next future slot without
+catching up.
+
+```sh
+nix develop -c sqlite3 -readonly discord-agent.db "SELECT * FROM schedules;"
+```
+
 ## Dry run (real LLM, no Discord)
 
 ```sh
@@ -51,8 +79,11 @@ NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/discord-agent > "$D/bot.
 This seeds the messages from the fixture, runs one turn against the configured LLM, and
 prints the tool calls. Nothing is sent to Discord. There is one fixture per behaviour:
 mention, celebration, smalltalk, burst, followup, xchan-isolation, xchan-reference,
-reaction-question, mention-bare and mention-unanswerable. After changing the prompt or a
-tool, run all of them and keep the outputs in `~/share/out/discord-agent/<timestamp>/`.
+reaction-question, mention-bare, mention-unanswerable, schedule-remind and
+schedule-weekly. After changing the prompt or a tool, run all of them and keep the outputs
+in `~/share/out/discord-agent/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
+(local time at `TZ_OFFSET_HOURS`) to pin the clock; otherwise the real time is used. The
+dry run also prints any schedules the turn stored.
 
 ## Test
 
@@ -69,5 +100,5 @@ nix develop -c sqlite3 -readonly discord-agent.db \
   "SELECT author, read, content FROM messages ORDER BY created_at DESC LIMIT 10;"
 ```
 
-The tables are `messages`, `reactions`, `pending_reactions`, `bot_messages` and `kv`.
+The tables are `messages`, `reactions`, `pending_reactions`, `bot_messages`, `schedules` and `kv`.
 `kv` holds the learned `notes` and the per-channel `next_wake_at:<ch>`.

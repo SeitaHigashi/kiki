@@ -36,7 +36,43 @@ CREATE TABLE IF NOT EXISTS pending_reactions (
     seen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_id, emoji, user_id)
 );
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    next_at INTEGER NOT NULL,
+    repeat TEXT NOT NULL DEFAULT 'none',
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 ";
+
+const DAY_MS: i64 = 86_400_000;
+
+/// A task the agent runs at `next_at` (unix ms) in `channel_id`.
+/// `repeat` is `none` | `daily` | `weekly`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schedule {
+    pub id: i64,
+    pub channel_id: u64,
+    pub prompt: String,
+    pub next_at: i64,
+    pub repeat: String,
+    pub created_by: String,
+}
+
+fn schedule_from_row(r: &Row) -> rusqlite::Result<Schedule> {
+    Ok(Schedule {
+        id: r.get(0)?,
+        channel_id: r.get::<_, i64>(1)? as u64,
+        prompt: r.get(2)?,
+        next_at: r.get(3)?,
+        repeat: r.get(4)?,
+        created_by: r.get(5)?,
+    })
+}
+
+const SCHEDULE_COLS: &str = "id, channel_id, prompt, next_at, repeat, created_by";
 
 /// Acknowledgement emoji: stored as reactions but never wake the agent.
 const ACK_EMOJI: &[&str] = &["👍", "❤️", "✅", "🙏", "👌", "🎉", "😄", "😊"];
@@ -325,6 +361,72 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn add_schedule(
+        &self,
+        channel: u64,
+        prompt: &str,
+        next_at: i64,
+        repeat: &str,
+        created_by: &str,
+        created_at: i64,
+    ) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO schedules (channel_id, prompt, next_at, repeat, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![channel as i64, prompt, next_at, repeat, created_by, created_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// A channel's schedules, soonest first.
+    pub fn list_schedules(&self, channel: u64) -> rusqlite::Result<Vec<Schedule>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {SCHEDULE_COLS} FROM schedules WHERE channel_id = ?1 ORDER BY next_at, id"))?;
+        let rows = st.query_map(params![channel as i64], schedule_from_row)?;
+        rows.collect()
+    }
+
+    /// Deletes schedule `id` only if it belongs to `channel`; returns whether it did.
+    pub fn cancel_schedule(&self, id: i64, channel: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute("DELETE FROM schedules WHERE id = ?1 AND channel_id = ?2", params![id, channel as i64])?;
+        Ok(n > 0)
+    }
+
+    /// Schedules with `next_at <= now_ms`, oldest first.
+    pub fn due_schedules(&self, now_ms: i64) -> rusqlite::Result<Vec<Schedule>> {
+        let mut st =
+            self.conn.prepare(&format!("SELECT {SCHEDULE_COLS} FROM schedules WHERE next_at <= ?1 ORDER BY next_at, id"))?;
+        let rows = st.query_map(params![now_ms], schedule_from_row)?;
+        rows.collect()
+    }
+
+    pub fn next_schedule_at(&self) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row("SELECT MIN(next_at) FROM schedules", [], |r| r.get(0))
+    }
+
+    /// After firing: a one-shot is deleted; a recurring one moves to its first slot after
+    /// `now_ms` (missed slots are skipped, not caught up). Fixed UTC offset, so whole-day
+    /// steps keep the wall-clock time.
+    pub fn advance_schedule(&self, id: i64, now_ms: i64) -> rusqlite::Result<()> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row("SELECT next_at, repeat FROM schedules WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((next_at, repeat)) = row else { return Ok(()) };
+        let step = match repeat.as_str() {
+            "daily" => DAY_MS,
+            "weekly" => 7 * DAY_MS,
+            _ => {
+                self.conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+                return Ok(());
+            }
+        };
+        let next = next_at + step * ((now_ms - next_at).max(0) / step + 1);
+        self.conn.execute("UPDATE schedules SET next_at = ?2 WHERE id = ?1", params![id, next])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +605,58 @@ mod tests {
         assert_eq!(s.record_reaction(1, "❓", 7, "alice").unwrap(), None);
         assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
         assert_eq!(s.reactions(1).unwrap(), vec![("❓".to_string(), 1)]);
+    }
+
+    #[test]
+    fn schedules_are_listed_and_cancelled_per_channel() {
+        let s = Store::open(":memory:").unwrap();
+        let a = s.add_schedule(10, "later", 5_000, "none", "alice", 0).unwrap();
+        let b = s.add_schedule(10, "sooner", 2_000, "daily", "alice", 0).unwrap();
+        let c = s.add_schedule(11, "elsewhere", 1_000, "none", "bob", 0).unwrap();
+        let ids: Vec<i64> = s.list_schedules(10).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, [b, a]);
+        assert_eq!(s.list_schedules(10).unwrap()[0].repeat, "daily");
+
+        assert!(!s.cancel_schedule(c, 10).unwrap(), "another channel's schedule is refused");
+        assert_eq!(s.list_schedules(11).unwrap().len(), 1);
+        assert!(s.cancel_schedule(a, 10).unwrap());
+        assert!(!s.cancel_schedule(a, 10).unwrap(), "already gone");
+        assert_eq!(s.list_schedules(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn due_schedules_and_next_schedule_at() {
+        let s = Store::open(":memory:").unwrap();
+        assert_eq!(s.next_schedule_at().unwrap(), None);
+        s.add_schedule(10, "a", 3_000, "none", "x", 0).unwrap();
+        s.add_schedule(11, "b", 1_000, "none", "x", 0).unwrap();
+        s.add_schedule(10, "c", 9_000, "none", "x", 0).unwrap();
+        assert_eq!(s.next_schedule_at().unwrap(), Some(1_000));
+        let due: Vec<String> = s.due_schedules(3_000).unwrap().into_iter().map(|x| x.prompt).collect();
+        assert_eq!(due, ["b", "a"]);
+        assert!(s.due_schedules(999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn advance_deletes_one_shots_and_moves_recurring_to_the_next_future_slot() {
+        let s = Store::open(":memory:").unwrap();
+        let once = s.add_schedule(10, "once", 1_000, "none", "x", 0).unwrap();
+        s.advance_schedule(once, 1_000).unwrap();
+        assert!(s.list_schedules(10).unwrap().is_empty());
+
+        // weekly, due at t0; the process was down for 3 weeks and a bit
+        let t0 = 10 * DAY_MS + 3_600_000;
+        let w = s.add_schedule(10, "weekly", t0, "weekly", "x", 0).unwrap();
+        s.advance_schedule(w, t0 + 21 * DAY_MS + 5_000).unwrap();
+        assert_eq!(s.list_schedules(10).unwrap()[0].next_at, t0 + 28 * DAY_MS, "same wall time, no catch-up");
+        // fired on time: exactly one step
+        s.advance_schedule(w, t0 + 28 * DAY_MS).unwrap();
+        assert_eq!(s.list_schedules(10).unwrap()[0].next_at, t0 + 35 * DAY_MS);
+
+        let d = s.add_schedule(11, "daily", t0, "daily", "x", 0).unwrap();
+        s.advance_schedule(d, t0 + 30_000).unwrap();
+        assert_eq!(s.list_schedules(11).unwrap()[0].next_at, t0 + DAY_MS);
+        s.advance_schedule(999, 0).unwrap(); // missing id is a no-op
     }
 
     #[test]

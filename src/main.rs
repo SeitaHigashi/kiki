@@ -30,6 +30,12 @@ fn unix_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Local time zone as a fixed UTC offset (no DST); default 9 (JST).
+fn tz_offset_from_env() -> Result<i32> {
+    let v = env_or("TZ_OFFSET_HOURS", "9");
+    v.trim().parse().ok().filter(|h: &i32| (-12..=14).contains(h)).with_context(|| format!("TZ_OFFSET_HOURS must be an integer in -12..=14, got {v}"))
+}
+
 fn llm_from_env() -> Result<OpenAiLlm> {
     OpenAiLlm::new(
         &env_or("LLM_BASE_URL", "http://127.0.0.1:8888/v1"),
@@ -178,18 +184,20 @@ impl DiscordOut for SerenityOut {
     }
 }
 
-/// Self-paced tick loop: runs a tick when the debounce window closes or the model's
-/// `sleep` wake time arrives, and a reflection when one is due.
+/// Self-paced tick loop: runs a tick when the debounce window closes, the model's
+/// `sleep` wake time arrives or a schedule is due, and a reflection when one is due.
 async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc<Mutex<Debouncers>>, notify: Arc<Notify>) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
     loop {
         let (now, now_ms) = (Instant::now(), unix_ms());
         let wakes = agent.wake_times().unwrap_or_default();
-        // serial worker: debounce-due channels in deadline order, then sleep-due ones
+        let schedules = agent.store.lock().unwrap().due_schedules(now_ms).unwrap_or_default();
+        // serial worker: debounce-due channels in deadline order, then sleep-due, then schedule-due ones
         let mut due = debouncer.lock().unwrap().due_channels(now);
-        for &(ch, w) in &wakes {
-            if now_ms >= w && !due.contains(&ch) {
+        let woken = wakes.iter().filter(|&&(_, w)| now_ms >= w).map(|&(ch, _)| ch);
+        for ch in woken.chain(schedules.iter().map(|s| s.channel_id)) {
+            if !due.contains(&ch) {
                 due.push(ch);
             }
         }
@@ -203,11 +211,18 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
                 }
                 // messages that arrived mid-tick may already have been read by that tick
                 let unread = agent.store.lock().unwrap().unread_count(Some(ch)).unwrap_or(0);
-                if unread > 0 || wake_due {
-                    match agent.tick(ch, Instant::now(), unix_ms()).await {
-                        Ok(o) => tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), "tick finished"),
-                        Err(e) => tracing::error!(channel = ch, error = %e, "tick failed"),
-                    }
+                let mine: Vec<_> = schedules.iter().filter(|s| s.channel_id == ch).cloned().collect();
+                let result = if !mine.is_empty() {
+                    Some(agent.scheduled_tick(ch, &mine, Instant::now(), unix_ms()).await)
+                } else if unread > 0 || wake_due {
+                    Some(agent.tick(ch, Instant::now(), unix_ms()).await)
+                } else {
+                    None
+                };
+                match result {
+                    Some(Ok(o)) => tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), scheduled = mine.len(), "tick finished"),
+                    Some(Err(e)) => tracing::error!(channel = ch, error = %e, "tick failed"),
+                    None => {}
                 }
             }
             continue;
@@ -224,7 +239,8 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
         if let Some(d) = debouncer.lock().unwrap().deadline() {
             next = next.min(d);
         }
-        for &(_, w) in &wakes {
+        let sched = agent.store.lock().unwrap().next_schedule_at().ok().flatten();
+        for w in wakes.iter().map(|&(_, w)| w).chain(sched) {
             next = next.min(now + Duration::from_millis((w - now_ms).max(0) as u64));
         }
         tokio::select! {
@@ -262,7 +278,8 @@ async fn run_bot() -> Result<()> {
         | GatewayIntents::GUILD_MESSAGE_TYPING;
     let mut client = Client::builder(&token, intents).event_handler(handler).await?;
     let out = SerenityOut { http: client.http.clone() };
-    let agent = Agent::new(llm_from_env()?, out, store, allowed);
+    let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
+    agent.tz_offset_h = tz_offset_from_env()?;
     tokio::spawn(run_ticks(agent, debouncer, notify));
     client.start().await?;
     Ok(())
@@ -282,6 +299,8 @@ struct Fixture {
     /// reactions, applied after the bot messages through the live reaction path
     #[serde(default)]
     reactions: Vec<FixtureReaction>,
+    /// fixed "now" as local time "YYYY-MM-DD HH:MM" (TZ_OFFSET_HOURS); default: the real clock
+    now: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -385,14 +404,22 @@ fn seed_fixture(
 async fn dry_run(path: &str) -> Result<()> {
     let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
     let store = Arc::new(Mutex::new(Store::open(":memory:")?));
-    let now_ms = unix_ms();
+    let tz = tz_offset_from_env()?;
+    let now_ms = match &fx.now {
+        Some(s) => agent::parse_local(s, tz).with_context(|| format!("fixture now must be \"YYYY-MM-DD HH:MM\", got {s}"))?,
+        None => unix_ms(),
+    };
     let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), now_ms - 120_000)?;
-    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store, allowed);
+    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
+    agent.tz_offset_h = tz;
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
     for (name, args) in &o.calls {
         println!("{name} {args}");
+    }
+    for s in store.lock().unwrap().list_schedules(target)? {
+        println!("stored schedule #{} at {} repeat={} by={}: {}", s.id, agent::fmt_local(s.next_at, tz), s.repeat, s.created_by, s.prompt);
     }
     Ok(())
 }
@@ -420,6 +447,18 @@ mod fixture_tests {
         let store = store.into_inner().unwrap();
         assert_eq!((target, allowed), (100, vec![100]));
         assert_eq!(store.unread_count(Some(100)).unwrap(), 3);
+    }
+
+    #[test]
+    fn schedule_fixtures_carry_a_local_now() {
+        for case in ["remind", "weekly"] {
+            let path = format!("fixtures/dryrun-schedule-{case}.json");
+            let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let now = agent::parse_local(fx.now.as_deref().unwrap(), 9).unwrap();
+            assert_eq!(agent::fmt_local(now, 9), "2026-12-01 (Tue) 14:03 (UTC+09:00)", "{path}");
+        }
+        let fx: Fixture = serde_json::from_str(&std::fs::read_to_string("fixtures/dryrun-burst.json").unwrap()).unwrap();
+        assert!(fx.now.is_none());
     }
 
     #[test]
