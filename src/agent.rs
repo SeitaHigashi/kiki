@@ -24,6 +24,7 @@ list (at most 10 bullet points) of concrete guidelines for yourself: what worked
 less, what people seem to want. Keep the useful parts of your current notes. If nothing \
 should change, call done.";
 const BACKGROUND_MESSAGES: usize = 5;
+const CONTEXT_MESSAGES: usize = 10;
 const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
@@ -100,7 +101,9 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
         Mode::Tick => vec![
             tool(
                 "read_chat",
-                "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block.",
+                "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
+                 `context` (if present) is the earlier conversation, already handled, including your own messages (author \"you (bot)\"): \
+                 use it to understand follow-ups, do not respond to it again.",
                 json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
                 &[],
             ),
@@ -403,13 +406,23 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
                 }
                 let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-                let blocks = self.db(|s| {
+                let (context, blocks) = self.db(|s| {
+                    let mut context = Vec::new();
+                    for m in s.context(cur, CONTEXT_MESSAGES)? {
+                        let mut v = msg_json(&m, &s.reactions(m.id)?);
+                        v["author"] = m.author.into();
+                        context.push(v);
+                    }
                     let msgs = s.unread(Some(cur), limit)?;
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
-                    blocks_json(s, msgs)
+                    Ok((context, blocks_json(s, msgs)?))
                 })?;
                 t.stale_refused.clear();
-                Ok(json!({"blocks": blocks}))
+                let mut v = json!({"blocks": blocks});
+                if !context.is_empty() {
+                    v["context"] = context.into();
+                }
+                Ok(v)
             }
             "read_channel" => {
                 let ch = req_id(&args, "channel_id")?;
@@ -726,6 +739,40 @@ mod dispatch_tests {
 
         let v = run(&mut a, &mut t, "read_chat", "{}").await;
         assert!(v["blocks"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_chat_shows_earlier_conversation_as_context() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        assert!(run(&mut a, &mut t, "read_chat", "{}").await.get("context").is_none(), "omitted when empty");
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&msg(1, 7, 0, "こんにちは")).unwrap();
+            s.mark_read(&[1]).unwrap();
+            s.record_bot_message(500, 10, "こんにちは！", 1_000).unwrap();
+            for i in 0..12 {
+                s.insert_message(&msg(10 + i, 8, 2 + i as i64, &format!("old{i}"))).unwrap();
+            }
+            s.mark_read(&(10..22).collect::<Vec<_>>()).unwrap();
+            s.insert_message(&msg(30, 7, 100, "あなたは何ができますか？")).unwrap();
+        }
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        let ctx = v["context"].as_array().unwrap_or_else(|| panic!("no context: {v}"));
+        let contents: Vec<&str> = ctx.iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(contents.len(), 10, "{v}");
+        assert_eq!(contents[0], "old2");
+        assert_eq!(contents[9], "old11");
+        assert!(!contents.contains(&"あなたは何ができますか？"));
+        assert_eq!(ctx[0]["author"], "user8");
+        assert_eq!(v["blocks"][0]["messages"][0]["content"], "あなたは何ができますか？");
+
+        // bot replies are in it, marked as the bot's own
+        a.store.lock().unwrap().record_bot_message(600, 10, "いろいろできます", 200_000).unwrap();
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        let last = v["context"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["author"], crate::store::BOT_AUTHOR);
+        assert_eq!(last["content"], "いろいろできます");
     }
 
     #[tokio::test]
