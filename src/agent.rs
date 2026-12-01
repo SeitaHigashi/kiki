@@ -28,6 +28,7 @@ const CONTEXT_MESSAGES: usize = 10;
 const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
+const MENTION_REFUSAL: &str = "you were mentioned: reply or react before ending";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EndReason {
@@ -76,11 +77,27 @@ pub struct Turn {
     /// (tool name, raw arguments) in call order, for logs and the dry run.
     pub calls: Vec<(String, String)>,
     stale_refused: HashSet<u64>,
+    /// read_chat returned a message that mentions the bot (DMs count as mentions).
+    mentioned: bool,
+    /// A send_message or add_reaction went through this turn.
+    responded: bool,
+    end_refused: bool,
 }
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
-        Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new() }
+        Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new(),
+               mentioned: false, responded: false, end_refused: false }
+    }
+
+    /// Ending with an unanswered mention is refused once; the second attempt goes through.
+    fn refuse_end(&mut self) -> bool {
+        let refuse = self.mentioned && !self.responded && !self.end_refused;
+        if refuse {
+            self.end_refused = true;
+            tracing::info!("mention guard: refused ending without reply or reaction");
+        }
+        refuse
     }
 }
 
@@ -292,6 +309,10 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
             msgs.push(reply);
             if calls.is_empty() {
+                if t.refuse_end() {
+                    msgs.push(Message::new("user", MENTION_REFUSAL));
+                    continue;
+                }
                 return Ok(Outcome { end: EndReason::NoToolCall, calls: t.calls });
             }
             for c in &calls {
@@ -424,6 +445,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                         context.push(v);
                     }
                     let msgs = s.unread(Some(cur), limit)?;
+                    t.mentioned |= msgs.iter().any(|m| m.mentions_me);
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
                     let reactions: Vec<Value> = s
                         .take_pending_reactions(cur)?
@@ -499,6 +521,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     let reply = if i == 0 { reply_to } else { None };
                     let emb = if i == last { embed.as_ref() } else { None };
                     let id = self.discord.send(ch, chunk, reply, emb).await?;
+                    t.responded = true;
                     self.db(|s| s.record_bot_message(id, ch, chunk, t.now_ms))?;
                     ids.push(id.to_string());
                 }
@@ -510,9 +533,13 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 let message = req_id(&args, "message_id")?;
                 let emoji = req_str(&args, "emoji")?;
                 self.discord.react(ch, message, emoji).await?;
+                t.responded = true;
                 Ok(json!({"ok": true}))
             }
             "ignore" => {
+                if t.refuse_end() {
+                    bail!(MENTION_REFUSAL);
+                }
                 tracing::info!(reason = args["reason"].as_str().unwrap_or(""), "model chose to ignore");
                 t.ended = true;
                 Ok(json!({"ok": true}))
@@ -530,6 +557,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 Ok(json!({"ok": true}))
             }
             "done" => {
+                if t.refuse_end() {
+                    bail!(MENTION_REFUSAL);
+                }
                 t.ended = true;
                 Ok(json!({"ok": true}))
             }
@@ -1099,5 +1129,103 @@ mod reflection_tests {
             a.store.lock().unwrap().record_bot_message(id, 10, "x", 2000).unwrap();
         }
         assert!(a.should_reflect(3000).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod mention_guard_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    const REFUSAL: &str = "you were mentioned: reply or react before ending";
+
+    fn mentioned(script: Vec<Message>) -> Agent<ScriptedLlm, FakeDiscord> {
+        let a = agent(script);
+        a.store.lock().unwrap().insert_message(&Msg { mentions_me: true, ..msg(1, 7, 0, "<@999> DBには何が入ってる？") }).unwrap();
+        a
+    }
+
+    fn names(o: &Outcome) -> Vec<&str> {
+        o.calls.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// Content of the last message of request `i`.
+    fn last_of(a: &Agent<ScriptedLlm, FakeDiscord>, i: usize) -> (String, String) {
+        let reqs = a.llm.requests.lock().unwrap();
+        let m = reqs[i].last().unwrap();
+        (m.role.clone(), m.content.clone().unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn done_after_unanswered_mention_is_refused_once() {
+        let mut a = mentioned(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(names(&o), ["read_chat", "done", "done"]);
+        let (role, content) = last_of(&a, 2);
+        assert_eq!(role, "tool");
+        assert!(content.contains(REFUSAL), "{content}");
+    }
+
+    #[tokio::test]
+    async fn ignore_after_unanswered_mention_is_refused_once() {
+        let mut a = mentioned(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("ignore", json!({"reason": "no question"}))]),
+            reply(vec![call("ignore", json!({"reason": "still nothing"}))]),
+        ]);
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(names(&o), ["read_chat", "ignore", "ignore"]);
+        assert!(last_of(&a, 2).1.contains(REFUSAL));
+    }
+
+    #[tokio::test]
+    async fn no_tool_call_after_unanswered_mention_continues_once() {
+        let mut a = mentioned(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            Message::new("assistant", "わかりません"),
+            Message::new("assistant", "わかりません"),
+        ]);
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::NoToolCall);
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 3);
+        assert_eq!(last_of(&a, 2), ("user".into(), REFUSAL.into()));
+    }
+
+    #[tokio::test]
+    async fn reply_or_reaction_lets_the_turn_end() {
+        for answer in [
+            call("send_message", json!({"channel_id": "10", "content": "見えません", "reply_to": "1"})),
+            call("add_reaction", json!({"channel_id": "10", "message_id": "1", "emoji": "👀"})),
+        ] {
+            let mut a = mentioned(vec![
+                reply(vec![call("read_chat", json!({}))]),
+                reply(vec![answer]),
+                reply(vec![call("done", json!({}))]),
+            ]);
+            let o = a.tick(10, Instant::now(), 0).await.unwrap();
+            assert_eq!(o.end, EndReason::Done);
+            assert_eq!(o.calls.len(), 3);
+            assert_eq!(a.llm.requests.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_mention_ignore_ends_immediately() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("ignore", json!({"reason": "small talk"}))]),
+        ]);
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "今日は寒いね")).unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(names(&o), ["read_chat", "ignore"]);
+        assert_eq!(a.llm.requests.lock().unwrap().len(), 2);
     }
 }
