@@ -159,7 +159,7 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
             ),
             tool(
                 "ignore",
-                "Deliberately do nothing this turn. Ends the turn.",
+                "Deliberately do nothing this turn. Ends the turn. Not allowed for a message that mentions you (mentions_me): reply or react to it instead.",
                 json!({"reason": {"type": "string"}}),
                 &["reason"],
             ),
@@ -169,7 +169,7 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
                 json!({"seconds": {"type": "integer"}}),
                 &["seconds"],
             ),
-            tool("done", "End the turn.", json!({}), &[]),
+            tool("done", "End the turn. If a message mentions you (mentions_me), reply or react to it first.", json!({}), &[]),
         ],
         Mode::Reflection => vec![
             tool(
