@@ -103,7 +103,10 @@ pub fn tool_schemas(mode: Mode) -> Vec<Value> {
                 "read_chat",
                 "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
                  `context` (if present) is the earlier conversation, already handled, including your own messages (author \"you (bot)\"): \
-                 use it to understand follow-ups, do not respond to it again.",
+                 use it to understand follow-ups, do not respond to it again. \
+                 `reactions_to_you` (if present) are new reactions on your own messages: feedback. \
+                 ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: reconsider and correct if wrong. \
+                 Otherwise usually ignore. Never thank people for reactions.",
                 json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
                 &[],
             ),
@@ -182,6 +185,15 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing {key}"))
 }
 
+/// First `n` chars, with `…` when cut.
+fn truncate(s: &str, n: usize) -> String {
+    let mut t: String = s.chars().take(n).collect();
+    if t.len() < s.len() {
+        t.push('…');
+    }
+    t
+}
+
 fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
     let mut v = json!({"id": m.id.to_string(), "content": m.content});
     if let Some(r) = m.reply_to {
@@ -239,11 +251,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             }
             bg.push_str(&format!("## channel {ch}\n"));
             for m in msgs {
-                let mut content: String = m.content.chars().take(BACKGROUND_CHARS).collect();
-                if content.len() < m.content.len() {
-                    content.push('…');
-                }
-                bg.push_str(&format!("{}: {content}\n", m.author));
+                bg.push_str(&format!("{}: {}\n", m.author, truncate(&m.content, BACKGROUND_CHARS)));
             }
         }
         if !bg.is_empty() {
@@ -255,10 +263,12 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// One turn about one channel.
     pub async fn tick(&mut self, channel: u64, now: Instant, now_ms: i64) -> Result<Outcome> {
-        let unread = self.db(|s| s.unread_count(Some(channel)))?;
+        let (unread, reactions) = self.db(|s| Ok((s.unread_count(Some(channel))?, s.pending_reaction_count(channel)?)))?;
+        let extra = if reactions > 0 { format!(" and {reactions} new reactions to your messages") } else { String::new() };
         let user = format!(
-            "New turn for channel {channel}. There are {unread} unread messages in channel {channel}. \
-             Call read_chat, then decide: reply, react, or ignore."
+            "New turn for channel {channel}. There are {} unread messages{extra} in channel {channel}. \
+             Call read_chat, then decide: reply, react, or ignore.",
+            unread - reactions
         );
         let system = self.system_prompt(channel)?;
         self.run_loop(Mode::Tick, Some(channel), system, user, now, now_ms).await
@@ -406,7 +416,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
                 }
                 let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-                let (context, blocks) = self.db(|s| {
+                let (context, blocks, reactions) = self.db(|s| {
                     let mut context = Vec::new();
                     for m in s.context(cur, CONTEXT_MESSAGES)? {
                         let mut v = msg_json(&m, &s.reactions(m.id)?);
@@ -415,12 +425,23 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                     }
                     let msgs = s.unread(Some(cur), limit)?;
                     s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
-                    Ok((context, blocks_json(s, msgs)?))
+                    let reactions: Vec<Value> = s
+                        .take_pending_reactions(cur)?
+                        .into_iter()
+                        .map(|r| {
+                            json!({"user": r.user, "emoji": r.emoji, "message_id": r.message_id.to_string(),
+                                   "your_message": truncate(&r.content, BACKGROUND_CHARS)})
+                        })
+                        .collect();
+                    Ok((context, blocks_json(s, msgs)?, reactions))
                 })?;
                 t.stale_refused.clear();
                 let mut v = json!({"blocks": blocks});
                 if !context.is_empty() {
                     v["context"] = context.into();
+                }
+                if !reactions.is_empty() {
+                    v["reactions_to_you"] = reactions.into();
                 }
                 Ok(v)
             }
@@ -773,6 +794,44 @@ mod dispatch_tests {
         let last = v["context"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["author"], crate::store::BOT_AUTHOR);
         assert_eq!(last["content"], "いろいろできます");
+    }
+
+    #[tokio::test]
+    async fn read_chat_returns_reactions_to_you_once() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        assert!(run(&mut a, &mut t, "read_chat", "{}").await.get("reactions_to_you").is_none(), "omitted when empty");
+        {
+            let s = a.store.lock().unwrap();
+            s.record_bot_message(500, 10, &format!("`Arc<Mutex<T>>` {}", "あ".repeat(300)), 0).unwrap();
+            assert!(s.record_reaction(500, "❓", 7, "alice").unwrap());
+        }
+        // the pending reaction alone shows up as new_unread
+        assert_eq!(run(&mut a, &mut t, "done", "{}").await["new_unread"], 1);
+
+        let v = run(&mut a, &mut t, "read_chat", "{}").await;
+        let r = &v["reactions_to_you"][0];
+        assert_eq!((r["user"].as_str(), r["emoji"].as_str(), r["message_id"].as_str()), (Some("alice"), Some("❓"), Some("500")), "{v}");
+        let content = r["your_message"].as_str().unwrap();
+        assert!(content.starts_with("`Arc<Mutex<T>>` あ") && content.ends_with('…'), "{content}");
+        assert_eq!(content.chars().count(), 201);
+        assert!(v.get("new_unread").is_none(), "{v}");
+
+        assert!(run(&mut a, &mut t, "read_chat", "{}").await.get("reactions_to_you").is_none(), "marked seen");
+    }
+
+    #[tokio::test]
+    async fn tick_prompt_mentions_pending_reactions() {
+        let mut a = agent(vec![]);
+        {
+            let s = a.store.lock().unwrap();
+            s.record_bot_message(500, 10, "x", 0).unwrap();
+            s.record_reaction(500, "🤔", 7, "alice").unwrap();
+        }
+        a.tick(10, Instant::now(), 0).await.unwrap();
+        let reqs = a.llm.requests.lock().unwrap();
+        let user = reqs[0][1].content.as_deref().unwrap();
+        assert!(user.contains("0 unread messages and 1 new reactions to your messages"), "{user}");
     }
 
     #[tokio::test]
