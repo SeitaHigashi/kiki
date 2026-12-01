@@ -20,6 +20,7 @@ use crate::timing::RateLimiter;
 
 mod tools;
 use tools::tool_schemas;
+pub use tools::Web;
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
@@ -161,12 +162,14 @@ pub struct Agent<L, D> {
     pub max_steps: usize,
     /// Local time zone as a fixed UTC offset in hours (TZ_OFFSET_HOURS).
     pub tz_offset_h: i32,
+    /// web_search / web_fetch; None hides both tools.
+    pub web: Option<Web>,
     limiter: RateLimiter,
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 8, tz_offset_h: 9, limiter: RateLimiter::default() }
+        Self { llm, discord, store, allowed, max_steps: 8, tz_offset_h: 9, web: None, limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -243,7 +246,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, mut t: Turn, system: String, user: String) -> Result<Outcome> {
-        let tools = tool_schemas(t.mode);
+        let tools = tool_schemas(t.mode, self.web.as_ref());
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
         for _ in 0..self.max_steps {
             let reply = self.llm.chat(&msgs, &tools).await?;
