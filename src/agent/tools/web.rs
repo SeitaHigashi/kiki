@@ -177,7 +177,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             if let Some(d) = url.domain() {
                 b = b.resolve(d, addr);
             }
-            let mut resp = b.build()?.get(url.clone()).header("User-Agent", "discord-agent/0.1").send().await?;
+            let mut resp = b.build()?.get(url.clone()).header("User-Agent", "kiki/0.1").send().await?;
             let status = resp.status();
             if status.is_redirection() {
                 let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("redirect without location"))?;

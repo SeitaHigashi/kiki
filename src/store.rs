@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn opens_a_db_with_the_old_schema() {
-        let path = std::env::temp_dir().join(format!("discord-agent-old-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kiki-old-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let c = Connection::open(&path).unwrap();

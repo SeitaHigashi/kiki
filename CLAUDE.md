@@ -1,4 +1,4 @@
-# discord-agent
+# kiki (聴)
 
 Muse-style autonomous Discord agent in Rust. It does not auto-reply: each tick the
 LLM calls `read_chat` and decides to reply / react / ignore / sleep via tools.
@@ -37,7 +37,7 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
   ~3 s, 406 prompt tokens, ~27 tok/s).
 - Dry run (real LLM, no Discord): `cargo run -- --dry-run fixtures/dryrun-<case>.json`
   prints the tool calls of one tick. Re-run all fixtures after any prompt/tool change
-  and write outputs to `~/share/out/discord-agent/<YYYYMMDD-HHMMSS>/<case>.out`.
+  and write outputs to `~/share/out/kiki/<YYYYMMDD-HHMMSS>/<case>.out`.
 
 ## Docs
 - `README.md`: setup and operation. `docs/PLAN.md`: current spec summary at the top,

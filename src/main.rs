@@ -348,7 +348,7 @@ async fn run_bot() -> Result<()> {
     if allowed.is_empty() {
         bail!("ALLOWED_CHANNELS is empty");
     }
-    let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "discord-agent.db"))?));
+    let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "kiki.db"))?));
     let debouncer = Arc::new(Mutex::new(Debouncers::default()));
     let notify = Arc::new(Notify::new());
     let shard = Arc::new(Mutex::new(None));
@@ -527,9 +527,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--dry-run") => dry_run(args.get(2).context("usage: discord-agent --dry-run <fixture.json>")?).await,
+        Some("--dry-run") => dry_run(args.get(2).context("usage: kiki --dry-run <fixture.json>")?).await,
         None => run_bot().await,
-        Some(other) => bail!("unknown argument {other}; usage: discord-agent [--dry-run <fixture.json>]"),
+        Some(other) => bail!("unknown argument {other}; usage: kiki [--dry-run <fixture.json>]"),
     }
 }
 

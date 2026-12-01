@@ -1,5 +1,5 @@
 {
-  description = "discord-agent - Muse-style autonomous Discord agent on a local OpenAI-compatible LLM";
+  description = "kiki (聴) - Muse-style autonomous Discord agent on a local OpenAI-compatible LLM";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -21,17 +21,17 @@
       {
         # Unit tests are offline (fakes + in-memory SQLite), so the sandboxed build runs them.
         packages.default = pkgs.rustPlatform.buildRustPackage {
-          pname = "discord-agent";
+          pname = "kiki";
           version = "0.1.0";
           src = ./.;
           # cargoHash (fetchCargoVendor) instead of cargoLock.lockFile: importCargoLock
           # fetches crates one by one and has hit sporadic crates.io 403s (see shirube).
-          cargoHash = "sha256-UGmDPzkNgyJKCqovQhfVrdg07ljTLAfuWUe0mzDryEE=";
+          cargoHash = "sha256-W1B29Vav4x13oeFs4bySh8kmeOinY2Wj4uX1GFraSAA=";
           doCheck = true;
           # nixpkgs' cargoSetupHook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
           # rusqlite's `bundled` feature and links a system libsqlite3 we don't provide.
           dontCargoUseSystemLibs = true;
-          meta.mainProgram = "discord-agent";
+          meta.mainProgram = "kiki";
         };
 
         # `nix flake check` = build + tests.
