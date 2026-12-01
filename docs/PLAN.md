@@ -185,6 +185,9 @@ Only sent on change. Code-driven, not an LLM tool.
 ## Revision 2026-12-01: tool_choice required, max_steps 15
 `LLM_TOOL_CHOICE` (default `required`) is sent as `tool_choice` so a step can no longer end with plain text (`NoToolCall`). All 15 fixtures, one run each at effort low: every run ended in `Done` both with and without it; call sequences matched except celebration (react only, no reply) and xchan-reference (one extra `read_channel`). Live log over the prior 7 days: 6 `Done`, 1 `MaxSteps`, 0 `NoToolCall`. `max_steps` raised from 8 to 15. Raw data: `~/share/out/discord-agent/20261201-184008-tool-choice-fixtures/`.
 
+## Revision 2026-12-01: idle thought in the Discord status
+The tick `done` tool takes a required `idle_thought` (one short Japanese line). `run_ticks` shows the last tick's line as `待機中（…）` while idle (first line, wrapping quotes/brackets stripped, max 30 chars); a tick ending in `ignore`, without a line, or with an error shows plain `待機中`. No extra LLM call.
+
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
 - **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.

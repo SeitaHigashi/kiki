@@ -68,6 +68,17 @@ pub struct Outcome {
     pub calls: Vec<(String, String)>,
 }
 
+impl Outcome {
+    /// `idle_thought` of the last `done`, cleaned up for a Discord status (one line, max 30 chars).
+    pub fn idle_thought(&self) -> Option<String> {
+        let (_, raw) = self.calls.iter().rev().find(|(n, _)| n == "done")?;
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let line = v["idle_thought"].as_str()?.lines().next()?;
+        let t = line.trim().trim_matches(|c: char| "\"'「」『』（）()".contains(c)).trim();
+        (!t.is_empty()).then(|| t.chars().take(30).collect())
+    }
+}
+
 /// Title of every code-posted notice embed (also prefixed to the stored text), so nobody takes it for the agent speaking.
 pub const SYSTEM_NOTICE_HEADER: &str = "⚙️ システム通知（自動投稿・エージェントの発言ではありません）";
 /// Discord blurple-grey; keeps notices visually apart from the agent's own embeds.
@@ -1324,5 +1335,25 @@ mod schedule_tests {
         assert_eq!(left.iter().map(|x| x.id).collect::<Vec<_>>(), [weekly]);
         assert_ne!(once, weekly);
         assert_eq!(left[0].next_at, NOW_MS - 1000 + 7 * 86_400_000);
+    }
+}
+
+#[cfg(test)]
+mod idle_thought_tests {
+    use super::*;
+
+    fn out(calls: &[(&str, &str)]) -> Outcome {
+        Outcome { end: EndReason::Done, calls: calls.iter().map(|(n, a)| (n.to_string(), a.to_string())).collect() }
+    }
+
+    #[test]
+    fn takes_last_done_cleaned_and_capped() {
+        let o = out(&[("read_chat", "{}"), ("done", r#"{"idle_thought":"「次はどんなテーマだろう？」\n二行目"}"#)]);
+        assert_eq!(o.idle_thought().as_deref(), Some("次はどんなテーマだろう？"));
+        let long = "あ".repeat(40);
+        assert_eq!(out(&[("done", &format!(r#"{{"idle_thought":"{long}"}}"#))]).idle_thought().unwrap().chars().count(), 30);
+        assert_eq!(out(&[("done", "{}")]).idle_thought(), None);
+        assert_eq!(out(&[("done", r#"{"idle_thought":"  "}"#)]).idle_thought(), None);
+        assert_eq!(out(&[("ignore", r#"{"reason":"x"}"#)]).idle_thought(), None);
     }
 }
