@@ -94,6 +94,8 @@ fn msg_from_row(r: &Row) -> rusqlite::Result<Msg> {
     })
 }
 
+pub const BOT_AUTHOR: &str = "you (bot)";
+
 const MSG_COLS: &str = "id, channel_id, author_id, author, content, reply_to, created_at, mentions_me";
 
 impl Store {
@@ -139,6 +141,22 @@ impl Store {
              ORDER BY created_at, id"
         ))?;
         let rows = st.query_map(params![channel as i64, limit as i64], msg_from_row)?;
+        rows.collect()
+    }
+
+    /// Newest `limit` already-handled messages of a channel (read user messages plus the
+    /// bot's own from `bot_messages`), oldest first. Bot messages get author_id 0 and
+    /// `BOT_AUTHOR`. Both `created_at` columns are unix ms.
+    pub fn context(&self, channel: u64, limit: usize) -> rusqlite::Result<Vec<Msg>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT * FROM (
+               SELECT {MSG_COLS} FROM messages WHERE channel_id = ?1 AND read = 1
+               UNION ALL
+               SELECT id, channel_id, 0, ?3, content, NULL, created_at, 0 FROM bot_messages WHERE channel_id = ?1
+               ORDER BY created_at DESC, id DESC LIMIT ?2)
+             ORDER BY created_at, id"
+        ))?;
+        let rows = st.query_map(params![channel as i64, limit as i64, BOT_AUTHOR], msg_from_row)?;
         rows.collect()
     }
 
@@ -297,6 +315,28 @@ mod tests {
         let ids: Vec<u64> = s.recent(10, 3).unwrap().iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![2, 3, 4]);
         assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "recent does not mark read");
+    }
+
+    #[test]
+    fn context_merges_read_messages_and_bot_replies_before_unread() {
+        let s = Store::open(":memory:").unwrap();
+        s.insert_message(&msg(1, 7, 0, "q1")).unwrap();
+        s.record_bot_message(500, 10, "a1", 1_000).unwrap();
+        s.insert_message(&msg(2, 7, 2, "q2")).unwrap();
+        s.record_bot_message(501, 10, "a2", 3_000).unwrap();
+        s.record_bot_message(502, 11, "other channel", 3_500).unwrap();
+        s.insert_message(&msg(3, 7, 4, "unread follow-up")).unwrap();
+        s.mark_read(&[1, 2]).unwrap();
+
+        let ctx = s.context(10, 10).unwrap();
+        let got: Vec<(&str, &str)> = ctx.iter().map(|m| (m.author.as_str(), m.content.as_str())).collect();
+        assert_eq!(got, [("user7", "q1"), (BOT_AUTHOR, "a1"), ("user7", "q2"), (BOT_AUTHOR, "a2")]);
+        assert_eq!(ctx[1].author_id, 0);
+
+        // newest N, still oldest first
+        let ids: Vec<u64> = s.context(10, 2).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 501]);
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "context does not mark read");
     }
 
     #[test]
