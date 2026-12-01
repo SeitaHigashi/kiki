@@ -253,6 +253,18 @@ struct Fixture {
     /// channel that is ticked (default: `channel_id`); other channels are read background
     target_channel: Option<u64>,
     messages: Vec<FixtureMsg>,
+    /// the bot's own earlier messages (channel defaults to `channel_id`)
+    #[serde(default)]
+    bot_messages: Vec<FixtureBotMsg>,
+}
+
+#[derive(Deserialize)]
+struct FixtureBotMsg {
+    id: u64,
+    channel_id: Option<u64>,
+    content: String,
+    #[serde(default)]
+    at_s: i64,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +279,9 @@ struct FixtureMsg {
     /// seconds after the first message
     #[serde(default)]
     at_s: i64,
+    /// already handled (shows up as `context`, not as unread)
+    #[serde(default)]
+    read: bool,
 }
 
 /// Logs instead of talking to Discord.
@@ -310,9 +325,12 @@ fn seed_fixture(fx: &Fixture, store: &Store, base: i64) -> Result<(u64, Vec<u64>
             created_at: base + m.at_s * 1000,
             mentions_me: m.mentions_me,
         })?;
-        if channel_id != target {
+        if channel_id != target || m.read {
             store.mark_read(&[m.id])?;
         }
+    }
+    for b in &fx.bot_messages {
+        store.record_bot_message(b.id, b.channel_id.unwrap_or(fx.channel_id), &b.content, base + b.at_s * 1000)?;
     }
     allowed.sort_unstable();
     Ok((target, allowed))
@@ -372,5 +390,21 @@ mod fixture_tests {
         assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
         assert_eq!(store.unread_count(Some(200)).unwrap(), 0);
         assert_eq!(store.recent(100, 5).unwrap()[0].created_at, 6000);
+    }
+
+    #[test]
+    fn read_messages_and_bot_messages_become_context() {
+        let fx: Fixture = serde_json::from_str(
+            r#"{"channel_id": 100, "messages": [
+                {"id": 1, "author_id": 7, "author": "alice", "content": "q", "read": true},
+                {"id": 2, "author_id": 7, "author": "alice", "content": "follow-up", "at_s": 30}
+            ], "bot_messages": [{"id": 500, "content": "a", "at_s": 10}]}"#,
+        )
+        .unwrap();
+        let store = Store::open(":memory:").unwrap();
+        seed_fixture(&fx, &store, 0).unwrap();
+        assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
+        let ctx: Vec<(u64, i64)> = store.context(100, 10).unwrap().iter().map(|m| (m.id, m.created_at)).collect();
+        assert_eq!(ctx, [(1, 0), (500, 10_000)]);
     }
 }

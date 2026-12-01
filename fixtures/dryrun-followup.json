@@ -1,0 +1,13 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "Pythonでリストを逆順にするには？"},
+    {"id": 2, "author_id": 7, "author": "alice", "at_s": 90,
+     "content": "それをRustで書くと？"}
+  ],
+  "bot_messages": [
+    {"id": 500, "at_s": 10,
+     "content": "スライスで逆順にできます。\n```python\nmy_list[::-1]\n```"}
+  ]
+}
