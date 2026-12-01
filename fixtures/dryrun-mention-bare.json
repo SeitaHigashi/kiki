@@ -1,5 +1,6 @@
 {
   "channel_id": 100,
+  "bot_name": "ルナ",
   "messages": [
     {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
      "content": "<@999>"}

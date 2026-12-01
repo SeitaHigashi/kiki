@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serenity::all::{
     ChannelId, Client, Context, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
-    Message as DcMessage, MessageId, Reaction, ReactionType, Ready, TypingStartEvent, UserId,
+    Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
+    TypingStartEvent, UserId,
 };
 use tokio::sync::Notify;
 
@@ -83,13 +84,58 @@ struct Handler {
     notify: Arc<Notify>,
     allowed: Vec<u64>,
     bot_id: AtomicU64,
+    /// (allowed channel, its guild), filled on `ready`; DM channels are absent.
+    channel_guilds: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Handler {
+    /// Stores the bot's display name for every allowed channel of `guild`.
+    fn store_name(&self, guild: u64, name: &str) {
+        let store = self.store.lock().unwrap();
+        for &(ch, _) in self.channel_guilds.lock().unwrap().iter().filter(|(_, g)| *g == guild) {
+            if let Err(e) = store.set_kv(&format!("bot_name:{ch}"), name) {
+                tracing::error!(error = %e, "storing bot name failed");
+            }
+        }
+        tracing::info!(guild, name, "bot name");
+    }
 }
 
 #[async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         self.bot_id.store(ready.user.id.get(), Ordering::Relaxed);
         tracing::info!(user = %ready.user.name, "connected to Discord");
+        let global = ready.user.global_name.as_deref().unwrap_or(&ready.user.name);
+        if let Err(e) = self.store.lock().unwrap().set_kv("bot_name", global) {
+            tracing::error!(error = %e, "storing bot name failed");
+        }
+        // Nicknames are per server: resolve the bot's member name in each allowed channel's guild.
+        let mut guilds = Vec::new();
+        for &ch in &self.allowed {
+            match ChannelId::new(ch).to_channel(&ctx).await {
+                Ok(Channel::Guild(gc)) => guilds.push((ch, gc.guild_id.get())),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(channel = ch, error = %e, "resolving channel failed"),
+            }
+        }
+        *self.channel_guilds.lock().unwrap() = guilds.clone();
+        guilds.sort_unstable_by_key(|g| g.1);
+        guilds.dedup_by_key(|g| g.1);
+        for (_, g) in guilds {
+            match ctx.http.get_member(g.into(), ready.user.id).await {
+                Ok(m) => self.store_name(g, m.display_name()),
+                Err(e) => tracing::warn!(guild = g, error = %e, "fetching own member failed"),
+            }
+        }
+    }
+
+    /// Sent for the bot itself even without the GUILD_MEMBERS intent: picks up nickname changes.
+    async fn guild_member_update(&self, _ctx: Context, _old: Option<Member>, _new: Option<Member>, ev: GuildMemberUpdateEvent) {
+        if ev.user.id.get() == self.bot_id.load(Ordering::Relaxed) {
+            let name = ev.nick.as_deref().or(ev.user.global_name.as_deref()).unwrap_or(&ev.user.name);
+            self.store_name(ev.guild_id.get(), name);
+        }
     }
 
     async fn message(&self, _ctx: Context, m: DcMessage) {
@@ -270,6 +316,7 @@ async fn run_bot() -> Result<()> {
         notify: notify.clone(),
         allowed: allowed.clone(),
         bot_id: AtomicU64::new(0),
+        channel_guilds: Mutex::default(),
     };
     let intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
@@ -301,6 +348,8 @@ struct Fixture {
     reactions: Vec<FixtureReaction>,
     /// fixed "now" as local time "YYYY-MM-DD HH:MM" (TZ_OFFSET_HOURS); default: the real clock
     now: Option<String>,
+    /// the bot's Discord display name (seeded as kv `bot_name`)
+    bot_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -370,6 +419,9 @@ fn seed_fixture(
 ) -> Result<(u64, Vec<u64>)> {
     let store = store_mx.lock().unwrap();
     let target = fx.target_channel.unwrap_or(fx.channel_id);
+    if let Some(name) = &fx.bot_name {
+        store.set_kv("bot_name", name)?;
+    }
     let mut allowed = vec![target];
     for m in &fx.messages {
         let channel_id = m.channel_id.unwrap_or(fx.channel_id);
