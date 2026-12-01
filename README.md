@@ -31,6 +31,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - `DB_PATH`: the SQLite file, created if missing.
    - `TZ_OFFSET_HOURS`: local time zone as a fixed UTC offset in hours (default `9`, JST;
      no DST). Used for the current time shown to the model and for schedule times.
+   - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
+     without it only `web_fetch` is offered.
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
 
 ## Run

@@ -18,7 +18,7 @@ use serenity::all::{
 };
 use tokio::sync::Notify;
 
-use agent::{Agent, DiscordOut, Embed};
+use agent::{Agent, DiscordOut, Embed, Web};
 use llm::{Llm, OpenAiLlm};
 use store::{Msg, Store};
 use timing::Debouncers;
@@ -44,6 +44,11 @@ fn llm_from_env() -> Result<OpenAiLlm> {
         // "none" disables thinking; this model also accepts low | medium | xhigh (not "high").
         &env_or("LLM_REASONING_EFFORT", "none"),
     )
+}
+
+/// web_fetch is always on; web_search needs BRAVE_API_KEY.
+fn web_from_env() -> Result<Web> {
+    Web::new(std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.is_empty()))
 }
 
 fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
@@ -327,6 +332,7 @@ async fn run_bot() -> Result<()> {
     let out = SerenityOut { http: client.http.clone() };
     let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
     agent.tz_offset_h = tz_offset_from_env()?;
+    agent.web = Some(web_from_env()?);
     tokio::spawn(run_ticks(agent, debouncer, notify));
     client.start().await?;
     Ok(())
@@ -464,6 +470,7 @@ async fn dry_run(path: &str) -> Result<()> {
     let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), now_ms - 120_000)?;
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
     agent.tz_offset_h = tz;
+    agent.web = Some(web_from_env()?);
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());

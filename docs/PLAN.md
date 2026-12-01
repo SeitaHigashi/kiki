@@ -63,6 +63,8 @@ serenity gateway ──events──▶ SQLite inbox (messages, reactions)  ─�
 |---|---|
 | `read_chat(channel_id?, limit)` | returns unread messages (id, author, content, reply-to, existing reactions) and marks them read. This is the "response_chat" entry point |
 | `read_history(channel_id, before_id?, limit)` | fetches older context through the Discord API |
+| `web_search(query, count?)` | Brave Search API, top results (title, url, description). Only when `BRAVE_API_KEY` is set |
+| `web_fetch(url)` | public http(s) page as plain text (≤4000 chars). Non-public addresses (loopback, private, link-local, CGNAT/tailnet, ULA) are refused per hop, connection pinned to the checked IP, ≤3 redirects, 15 s, 1 MB |
 | `send_message(channel_id, content, reply_to?, embed?)` | sends markdown or code blocks, and an embed (title, description, color) if given. Splits at 2000 chars and closes any unclosed ``` fence before sending |
 | `add_reaction(channel_id, message_id, emoji)` | Unicode emoji or a custom emoji `name:id` |
 | `ignore(reason)` | explicitly skips the turn; the reason is logged for reflection |
@@ -169,11 +171,17 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
 - Not verified yet: live (log line `bot name` with the real nickname per guild; a nickname change picked up without restart).
 - Not done: a name-only address does not set `mentions_me`, so it gets the normal 3 s debounce and no mention guard. Add a name match in `to_msg` if the model misses such messages live.
 
+## Revision 2026-12-01: web_search (Brave) and web_fetch
+- New tool group `src/agent/tools/web.rs`, listed after the read tools. `Agent.web: Option<Web>`; `None` (tests) hides both tools. `main.rs` always sets it, so `web_fetch` is on; `web_search` needs `BRAVE_API_KEY`.
+- `web_fetch` safety: http(s) only; every resolved address of the host must be public, and the request is pinned to that address (`ClientBuilder::resolve`), so DNS rebinding cannot reach llama-swap (127.0.0.1:8888) or the tailnet. Redirects are followed by hand with the same check. HTML → text is a naive tag stripper (no new crate). Description tells the model the page text is untrusted.
+- Dry runs with `low` (`~/share/out/discord-agent/20261201-160403/`, 15 fixtures): new `web-fetch` → `web_fetch(blog.rust-lang.org)` → "Announcing Rust 1.100.1" (correct); new `web-search` (no key yet) → `web_fetch(www.rust-lang.org)`, redirect followed, answer 1.100.1 (correct). No other fixture called a web tool.
+- Not verified yet: `web_search` against the real Brave API (no key on this host); live.
+
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
 - **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.
 - **Git remote:** none yet; nothing has been pushed.
-- **New tools:** answer questions about the bot's own DB/state; web search (requested by the server owner).
+- **New tools:** answer questions about the bot's own DB/state.
 - **Answer accuracy:** the 27B model still names nonexistent APIs. Options: a larger model for answers, a search tool, or a review step.
 - **Reflection input:** `ignore` reasons only go to the log; storing them would give reflection more to work with.
 - **Cross-channel:** a `crosspost` tool and per-channel summaries, once the prompts get too long.
