@@ -58,21 +58,27 @@ pub struct OpenAiLlm {
     base_url: String,
     model: String,
     reasoning_effort: String,
+    /// `tool_choice` sent when set (LLM_TOOL_CHOICE, e.g. "required"); omitted means "auto".
+    pub tool_choice: Option<String>,
 }
 
 impl OpenAiLlm {
     pub fn new(base_url: &str, model: &str, reasoning_effort: &str) -> Result<Self> {
         let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
-        Ok(Self { client, base_url: base_url.trim_end_matches('/').into(), model: model.into(), reasoning_effort: reasoning_effort.into() })
+        Ok(Self { client, base_url: base_url.trim_end_matches('/').into(), model: model.into(), reasoning_effort: reasoning_effort.into(), tool_choice: None })
     }
 
     fn body(&self, messages: &[Message], tools: &[Value]) -> Value {
-        serde_json::json!({
+        let mut b = serde_json::json!({
             "model": self.model,
             "messages": messages,
             "tools": tools,
             "reasoning_effort": self.reasoning_effort,
-        })
+        });
+        if let Some(tc) = &self.tool_choice {
+            b["tool_choice"] = tc.as_str().into();
+        }
+        b
     }
 }
 
@@ -106,6 +112,14 @@ impl Llm for OpenAiLlm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_choice_is_sent_only_when_set() {
+        let mut llm = OpenAiLlm::new("http://x/v1", "m", "low").unwrap();
+        assert!(llm.body(&[], &[]).get("tool_choice").is_none());
+        llm.tool_choice = Some("required".into());
+        assert_eq!(llm.body(&[], &[])["tool_choice"], "required");
+    }
 
     #[test]
     fn reasoning_effort_is_configurable() {

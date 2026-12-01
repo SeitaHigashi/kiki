@@ -28,6 +28,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      To copy an id, enable Developer Mode and right-click the channel.
    - `LLM_BASE_URL`, `LLM_MODEL`: e.g. `chat`, the llama-swap alias.
    - `LLM_REASONING_EFFORT`: `none` (default) | `low` | `medium` | `xhigh`.
+   - `LLM_TOOL_CHOICE`: `required` (default; every step must call a tool) | `auto`.
    - `DB_PATH`: the SQLite file, created if missing.
    - `TZ_OFFSET_HOURS`: local time zone as a fixed UTC offset in hours (default `9`, JST;
      no DST). Used for the current time shown to the model and for schedule times.

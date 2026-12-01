@@ -29,6 +29,10 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
 - Live bot runs with `low` since 2026-12-01. Measured that day on all 10 fixtures
   (one run each): identical decisions for none and low, avg tick 8.9 s vs 16.7 s;
   both still make occasional factual slips (e.g. nonexistent Rust APIs).
+- `LLM_TOOL_CHOICE` (default `required`, `auto` to disable) is sent as `tool_choice`. Measured
+  2026-12-01 on all fixtures (one run each, effort low): same decisions as `auto`, no lost replies.
+  A 2-tool toy prompt with `required` put the reply in `content` and only called `done`, so
+  re-check fixtures after changing tools.
 - Measured 2026-11-30: tool calling works (celebration message -> `add_reaction(🎉)`,
   ~3 s, 406 prompt tokens, ~27 tok/s).
 - Dry run (real LLM, no Discord): `cargo run -- --dry-run fixtures/dryrun-<case>.json`
