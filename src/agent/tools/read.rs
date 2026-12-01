@@ -1,0 +1,133 @@
+//! read_chat, read_channel, read_history.
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+
+use super::{id, opt_id, req_id, tool};
+use crate::agent::{truncate, Agent, DiscordOut, Turn, BACKGROUND_CHARS};
+use crate::llm::Llm;
+use crate::store::{group_bursts, Msg, Store};
+
+const CONTEXT_MESSAGES: usize = 10;
+
+fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
+    let mut v = json!({"id": m.id.to_string(), "content": m.content});
+    if let Some(r) = m.reply_to {
+        v["reply_to"] = r.to_string().into();
+    }
+    if m.mentions_me {
+        v["mentions_me"] = true.into();
+    }
+    if !reactions.is_empty() {
+        v["reactions"] = reactions.iter().map(|(e, n)| format!("{e}x{n}")).collect::<Vec<_>>().into();
+    }
+    v
+}
+
+/// Burst-grouped messages as read_chat / read_channel return them.
+fn blocks_json(s: &Store, msgs: Vec<Msg>) -> rusqlite::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for b in group_bursts(msgs) {
+        let mut ms = Vec::new();
+        for m in &b.messages {
+            ms.push(msg_json(m, &s.reactions(m.id)?));
+        }
+        out.push(json!({"channel_id": b.channel_id.to_string(), "author": b.author, "messages": ms}));
+    }
+    Ok(out)
+}
+
+pub(super) fn schemas() -> Vec<Value> {
+    vec![
+        tool(
+            "read_chat",
+            "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
+             `context` (if present) is the earlier conversation, already handled, including your own messages (author \"you (bot)\"): \
+             use it to understand follow-ups, do not respond to it again. \
+             `reactions_to_you` (if present) are new reactions on your own messages: feedback. \
+             ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: reconsider and correct if wrong. \
+             Otherwise usually ignore. Never thank people for reactions.",
+            json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
+            &[],
+        ),
+        tool(
+            "read_channel",
+            "Look at recent messages of another channel for background (read-only; you cannot reply there this turn).",
+            json!({"channel_id": id("channel id"), "limit": {"type": "integer"}}),
+            &["channel_id"],
+        ),
+        tool(
+            "read_history",
+            "Fetch older messages of a channel from Discord for more context.",
+            json!({"channel_id": id("channel id"), "before_id": id("optional message id"), "limit": {"type": "integer"}}),
+            &["channel_id"],
+        ),
+    ]
+}
+
+impl<L: Llm, D: DiscordOut> Agent<L, D> {
+    pub(super) async fn read_chat(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
+        let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
+        if let Some(ch) = opt_id(args, "channel_id")?.filter(|&c| c != cur) {
+            bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
+        }
+        let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+        let (context, blocks, reactions) = self.db(|s| {
+            let mut context = Vec::new();
+            for m in s.context(cur, CONTEXT_MESSAGES)? {
+                let mut v = msg_json(&m, &s.reactions(m.id)?);
+                v["author"] = m.author.into();
+                context.push(v);
+            }
+            let msgs = s.unread(Some(cur), limit)?;
+            t.mentioned |= msgs.iter().any(|m| m.mentions_me);
+            if let Some(m) = msgs.last() {
+                t.request = Some(m.clone());
+            }
+            s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
+            let reactions: Vec<Value> = s
+                .take_pending_reactions(cur)?
+                .into_iter()
+                .map(|r| {
+                    json!({"user": r.user, "emoji": r.emoji, "message_id": r.message_id.to_string(),
+                           "your_message": truncate(&r.content, BACKGROUND_CHARS)})
+                })
+                .collect();
+            Ok((context, blocks_json(s, msgs)?, reactions))
+        })?;
+        t.stale_refused.clear();
+        let mut v = json!({"blocks": blocks});
+        if !context.is_empty() {
+            v["context"] = context.into();
+        }
+        if !reactions.is_empty() {
+            v["reactions_to_you"] = reactions.into();
+        }
+        Ok(v)
+    }
+
+    pub(super) async fn read_channel(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
+        let ch = req_id(args, "channel_id")?;
+        self.check_channel(ch)?;
+        let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+        let blocks = self.db(|s| blocks_json(s, s.recent(ch, limit)?))?;
+        Ok(json!({"blocks": blocks}))
+    }
+
+    pub(super) async fn read_history(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
+        let ch = req_id(args, "channel_id")?;
+        self.check_channel(ch)?;
+        let before = opt_id(args, "before_id")?;
+        let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u8;
+        let msgs = self.discord.history(ch, before, limit).await?;
+        let msgs: Vec<Value> = msgs
+            .iter()
+            .map(|m| {
+                let mut v = msg_json(m, &[]);
+                v["author"] = m.author.clone().into();
+                v
+            })
+            .collect();
+        Ok(json!({"messages": msgs}))
+    }
+}

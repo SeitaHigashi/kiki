@@ -16,6 +16,10 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
 - Package builds with nixpkgs' rustc (1.99 as of 2026-11-30); the dev shell uses
   rust-overlay stable (1.100). Don't rely on features newer than nixpkgs' rustc.
 
+## Code layout
+- Tools: one group per file in `src/agent/tools/` (`read`, `write`, `schedule`, `control`),
+  schema + handler together. The order the LLM sees is set in `tools/mod.rs::tool_schemas`.
+
 ## LLM
 - Local llama-swap, OpenAI-compatible: `http://127.0.0.1:8888/v1`.
 - Model `ternary-bonsai-2.5-27b` (alias `chat`; `.env` uses `LLM_MODEL=chat`).

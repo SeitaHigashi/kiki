@@ -4,20 +4,23 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 
 #[cfg(test)]
 use crate::llm::FunctionCall;
 use crate::llm::{Llm, Message, ToolCall};
-use crate::split::split_message;
-use crate::store::{group_bursts, Msg, Schedule, Store};
+use crate::store::{Msg, Schedule, Store};
 use crate::timing::RateLimiter;
 
-const DISCORD_MAX_CHARS: usize = 2000;
+mod tools;
+use tools::tool_schemas;
+
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
 Look at what you posted and how people reacted or replied. Then call update_notes with a short \
@@ -25,18 +28,12 @@ list (at most 10 bullet points) of concrete guidelines for yourself: what worked
 less, what people seem to want. Keep the useful parts of your current notes. If nothing \
 should change, call done.";
 const BACKGROUND_MESSAGES: usize = 5;
-const CONTEXT_MESSAGES: usize = 10;
 const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
 const MENTION_REFUSAL: &str = "you were mentioned: reply or react before ending";
 const SCHEDULE_REFUSAL: &str = "this is a scheduled task: post the result with send_message before ending";
-const MAX_SCHEDULES_PER_CHANNEL: usize = 20;
-const MAX_SCHEDULE_PROMPT_CHARS: usize = 1000;
 const LATE_AFTER_MS: i64 = 60_000;
-/// A relative schedule whose time already passed (long backlog) fires this soon instead.
-const OVERDUE_DELAY_MS: i64 = 5_000;
-const NOTICE_PROMPT_CHARS: usize = 100;
 
 /// Fixed offset (no DST). Panics outside -23..=23 h; `main` validates TZ_OFFSET_HOURS.
 fn tz(offset_h: i32) -> FixedOffset {
@@ -147,124 +144,6 @@ impl Turn {
     }
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required},
-        }
-    })
-}
-
-pub fn tool_schemas(mode: Mode) -> Vec<Value> {
-    let id = |d: &str| json!({"type": "string", "description": d});
-    match mode {
-        Mode::Tick => vec![
-            tool(
-                "read_chat",
-                "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
-                 `context` (if present) is the earlier conversation, already handled, including your own messages (author \"you (bot)\"): \
-                 use it to understand follow-ups, do not respond to it again. \
-                 `reactions_to_you` (if present) are new reactions on your own messages: feedback. \
-                 ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: reconsider and correct if wrong. \
-                 Otherwise usually ignore. Never thank people for reactions.",
-                json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
-                &[],
-            ),
-            tool(
-                "read_channel",
-                "Look at recent messages of another channel for background (read-only; you cannot reply there this turn).",
-                json!({"channel_id": id("channel id"), "limit": {"type": "integer"}}),
-                &["channel_id"],
-            ),
-            tool(
-                "read_history",
-                "Fetch older messages of a channel from Discord for more context.",
-                json!({"channel_id": id("channel id"), "before_id": id("optional message id"), "limit": {"type": "integer"}}),
-                &["channel_id"],
-            ),
-            tool(
-                "send_message",
-                "Post a message (markdown, ``` code blocks). Optionally reply to a message and attach an embed.",
-                json!({
-                    "channel_id": id("channel id"),
-                    "content": {"type": "string"},
-                    "reply_to": id("optional message id to reply to"),
-                    "embed": {"type": "object", "properties": {
-                        "title": {"type": "string"}, "description": {"type": "string"}, "color": {"type": "integer"}}},
-                }),
-                &["channel_id", "content"],
-            ),
-            tool(
-                "add_reaction",
-                "React to a message with a Unicode emoji or a custom emoji name:id.",
-                json!({"channel_id": id("channel id"), "message_id": id("message id"), "emoji": {"type": "string"}}),
-                &["channel_id", "message_id", "emoji"],
-            ),
-            tool(
-                "ignore",
-                "Deliberately do nothing this turn. Ends the turn. Not allowed for a message that mentions you (mentions_me): reply or react to it instead.",
-                json!({"reason": {"type": "string"}}),
-                &["reason"],
-            ),
-            tool(
-                "sleep",
-                "Wake up again after this many seconds even if nobody posts.",
-                json!({"seconds": {"type": "integer"}}),
-                &["seconds"],
-            ),
-            tool(
-                "schedule",
-                "Schedule a task in the current channel: at that time you get a turn with `prompt` as the task and must post \
-                 the result. Use for reminders (\"remind me in 3 days\") and recurring posts (\"every Monday 9:00\"). \
-                 Give exactly one of `at` (local time \"YYYY-MM-DD HH:MM\") or `in_minutes`. `repeat`: none (default), \
-                 daily, or weekly (same weekday and time as `at`). `in_minutes` counts from the request message, not from now. \
-                 A confirmation with the id and the resolved time is posted to the channel automatically: do not repeat it.",
-                json!({
-                    "prompt": {"type": "string", "description": "what to do or say then, self-contained; no <@…> mentions (the asker is recorded automatically)"},
-                    "at": {"type": "string", "description": "local time \"YYYY-MM-DD HH:MM\""},
-                    "in_minutes": {"type": "integer"},
-                    "repeat": {"type": "string", "enum": ["none", "daily", "weekly"]},
-                }),
-                &["prompt"],
-            ),
-            tool("list_schedules", "List this channel's scheduled tasks.", json!({}), &[]),
-            tool("cancel_schedule", "Cancel one of this channel's scheduled tasks by id. A confirmation is posted automatically.", json!({"id": id("schedule id")}), &["id"]),
-            tool("done", "End the turn. If a message mentions you (mentions_me), reply or react to it first.", json!({}), &[]),
-        ],
-        Mode::Reflection => vec![
-            tool(
-                "update_notes",
-                "Replace your learned guidelines with this text.",
-                json!({"text": {"type": "string"}}),
-                &["text"],
-            ),
-            tool("done", "End without changing the notes.", json!({}), &[]),
-        ],
-    }
-}
-
-fn opt_id(args: &Value, key: &str) -> Result<Option<u64>> {
-    match args.get(key) {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
-        Some(Value::String(s)) => s.trim().parse::<u64>().ok().filter(|&id| id != 0).map(Some),
-        Some(Value::Number(n)) => n.as_u64().filter(|&id| id != 0).map(Some),
-        Some(_) => None,
-    }
-    .ok_or_else(|| anyhow!("{key} must be a non-zero numeric id"))
-}
-
-fn req_id(args: &Value, key: &str) -> Result<u64> {
-    opt_id(args, key)?.ok_or_else(|| anyhow!("missing {key}"))
-}
-
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing {key}"))
-}
-
 /// First `n` chars, with `…` when cut.
 fn truncate(s: &str, n: usize) -> String {
     let mut t: String = s.chars().take(n).collect();
@@ -272,33 +151,6 @@ fn truncate(s: &str, n: usize) -> String {
         t.push('…');
     }
     t
-}
-
-fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
-    let mut v = json!({"id": m.id.to_string(), "content": m.content});
-    if let Some(r) = m.reply_to {
-        v["reply_to"] = r.to_string().into();
-    }
-    if m.mentions_me {
-        v["mentions_me"] = true.into();
-    }
-    if !reactions.is_empty() {
-        v["reactions"] = reactions.iter().map(|(e, n)| format!("{e}x{n}")).collect::<Vec<_>>().into();
-    }
-    v
-}
-
-/// Burst-grouped messages as read_chat / read_channel return them.
-fn blocks_json(s: &Store, msgs: Vec<Msg>) -> rusqlite::Result<Vec<Value>> {
-    let mut out = Vec::new();
-    for b in group_bursts(msgs) {
-        let mut ms = Vec::new();
-        for m in &b.messages {
-            ms.push(msg_json(m, &s.reactions(m.id)?));
-        }
-        out.push(json!({"channel_id": b.channel_id.to_string(), "author": b.author, "messages": ms}));
-    }
-    Ok(out)
 }
 
 pub struct Agent<L, D> {
@@ -489,27 +341,6 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         }
     }
 
-    /// Code-written confirmation, replying to the turn's request message. Bypasses the
-    /// rate limiter (bounded by the schedule rails and max_steps) so the model's own sends
-    /// cannot starve it. Marks the turn as having posted; the outcome goes into `v`.
-    async fn notice(&mut self, t: &mut Turn, ch: u64, content: &str, v: &mut Value) {
-        let embed = Embed { title: Some(SYSTEM_NOTICE_HEADER.into()), description: Some(content.into()), color: Some(SYSTEM_NOTICE_COLOR) };
-        // stored with the header so `context` and reflection show it is not the agent speaking
-        let content = &format!("{SYSTEM_NOTICE_HEADER}\n{content}");
-        let reply_to = t.request.as_ref().map(|m| m.id);
-        match self.discord.send(ch, "", reply_to, Some(&embed)).await {
-            Ok(id) => {
-                t.responded = true;
-                t.sent = true;
-                if let Err(e) = self.db(|s| s.record_bot_message(id, ch, content, t.now_ms)) {
-                    tracing::error!(error = %e, "recording confirmation failed");
-                }
-                v["confirmation_posted"] = true.into();
-            }
-            Err(e) => v["confirmation_error"] = e.to_string().into(),
-        }
-    }
-
     /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
     pub async fn dispatch(&mut self, t: &mut Turn, name: &str, raw_args: &str) -> String {
         t.calls.push((name.to_string(), raw_args.to_string()));
@@ -522,225 +353,6 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             v["new_unread"] = unread.into();
         }
         v.to_string()
-    }
-
-    async fn run_tool(&mut self, t: &mut Turn, name: &str, raw: &str) -> Result<Value> {
-        if !tool_schemas(t.mode).iter().any(|s| s["function"]["name"] == name) {
-            bail!("unknown tool: {name}");
-        }
-        let args: Value = if raw.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(raw).map_err(|e| anyhow!("invalid arguments JSON: {e}"))?
-        };
-        if !args.is_object() {
-            bail!("invalid arguments: expected a JSON object");
-        }
-
-        match name {
-            "read_chat" => {
-                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
-                if let Some(ch) = opt_id(&args, "channel_id")?.filter(|&c| c != cur) {
-                    bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
-                }
-                let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-                let (context, blocks, reactions) = self.db(|s| {
-                    let mut context = Vec::new();
-                    for m in s.context(cur, CONTEXT_MESSAGES)? {
-                        let mut v = msg_json(&m, &s.reactions(m.id)?);
-                        v["author"] = m.author.into();
-                        context.push(v);
-                    }
-                    let msgs = s.unread(Some(cur), limit)?;
-                    t.mentioned |= msgs.iter().any(|m| m.mentions_me);
-                    if let Some(m) = msgs.last() {
-                        t.request = Some(m.clone());
-                    }
-                    s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
-                    let reactions: Vec<Value> = s
-                        .take_pending_reactions(cur)?
-                        .into_iter()
-                        .map(|r| {
-                            json!({"user": r.user, "emoji": r.emoji, "message_id": r.message_id.to_string(),
-                                   "your_message": truncate(&r.content, BACKGROUND_CHARS)})
-                        })
-                        .collect();
-                    Ok((context, blocks_json(s, msgs)?, reactions))
-                })?;
-                t.stale_refused.clear();
-                let mut v = json!({"blocks": blocks});
-                if !context.is_empty() {
-                    v["context"] = context.into();
-                }
-                if !reactions.is_empty() {
-                    v["reactions_to_you"] = reactions.into();
-                }
-                Ok(v)
-            }
-            "read_channel" => {
-                let ch = req_id(&args, "channel_id")?;
-                self.check_channel(ch)?;
-                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-                let blocks = self.db(|s| blocks_json(s, s.recent(ch, limit)?))?;
-                Ok(json!({"blocks": blocks}))
-            }
-            "read_history" => {
-                let ch = req_id(&args, "channel_id")?;
-                self.check_channel(ch)?;
-                let before = opt_id(&args, "before_id")?;
-                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u8;
-                let msgs = self.discord.history(ch, before, limit).await?;
-                let msgs: Vec<Value> = msgs
-                    .iter()
-                    .map(|m| {
-                        let mut v = msg_json(m, &[]);
-                        v["author"] = m.author.clone().into();
-                        v
-                    })
-                    .collect();
-                Ok(json!({"messages": msgs}))
-            }
-            "send_message" => {
-                let ch = Self::check_writable(t, req_id(&args, "channel_id")?)?;
-                self.check_channel(ch)?;
-                let content = args["content"].as_str().unwrap_or("");
-                let reply_to = opt_id(&args, "reply_to")?;
-                let embed: Option<Embed> = match args.get("embed") {
-                    None | Some(Value::Null) => None,
-                    Some(e) => Some(serde_json::from_value(e.clone()).map_err(|e| anyhow!("invalid embed: {e}"))?),
-                };
-                if content.trim().is_empty() && embed.is_none() {
-                    bail!("content is empty");
-                }
-                if self.db(|s| s.unread_count(Some(ch)))? > 0 && t.stale_refused.insert(ch) {
-                    bail!("stale: new messages arrived, call read_chat first");
-                }
-                let mut chunks = split_message(content, DISCORD_MAX_CHARS);
-                if chunks.is_empty() {
-                    chunks.push(String::new());
-                }
-                let last = chunks.len() - 1;
-                let mut ids = Vec::new();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    if !self.limiter.try_acquire(ch, t.now) {
-                        return Ok(json!({
-                            "error": "rate limited: at most 3 messages per channel per 60s",
-                            "sent_message_ids": ids,
-                        }));
-                    }
-                    let reply = if i == 0 { reply_to } else { None };
-                    let emb = if i == last { embed.as_ref() } else { None };
-                    let id = self.discord.send(ch, chunk, reply, emb).await?;
-                    t.responded = true;
-                    t.sent = true;
-                    self.db(|s| s.record_bot_message(id, ch, chunk, t.now_ms))?;
-                    ids.push(id.to_string());
-                }
-                Ok(json!({"ok": true, "message_ids": ids}))
-            }
-            "add_reaction" => {
-                let ch = Self::check_writable(t, req_id(&args, "channel_id")?)?;
-                self.check_channel(ch)?;
-                let message = req_id(&args, "message_id")?;
-                let emoji = req_str(&args, "emoji")?;
-                self.discord.react(ch, message, emoji).await?;
-                t.responded = true;
-                Ok(json!({"ok": true}))
-            }
-            "ignore" => {
-                if let Some(why) = t.refuse_end() {
-                    bail!(why);
-                }
-                tracing::info!(reason = args["reason"].as_str().unwrap_or(""), "model chose to ignore");
-                t.ended = true;
-                Ok(json!({"ok": true}))
-            }
-            "sleep" => {
-                let secs = args["seconds"].as_f64().ok_or_else(|| anyhow!("missing seconds"))?.clamp(10.0, 86_400.0) as i64;
-                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
-                self.db(|s| s.set_kv(&format!("next_wake_at:{cur}"), &(t.now_ms + secs * 1000).to_string()))?;
-                Ok(json!({"ok": true, "wake_in_seconds": secs}))
-            }
-            "schedule" => {
-                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
-                let prompt = req_str(&args, "prompt")?.trim();
-                if prompt.is_empty() {
-                    bail!("prompt is empty");
-                }
-                if prompt.chars().count() > MAX_SCHEDULE_PROMPT_CHARS {
-                    bail!("prompt is longer than {MAX_SCHEDULE_PROMPT_CHARS} characters");
-                }
-                let at = args.get("at").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                let mins = args.get("in_minutes").filter(|v| !v.is_null());
-                let next_at = match (at, mins) {
-                    (Some(at), None) => parse_local(at, self.tz_offset_h)
-                        .ok_or_else(|| anyhow!("at must be local time \"YYYY-MM-DD HH:MM\", got {at:?}"))?,
-                    (None, Some(m)) => {
-                        let m = m.as_i64().filter(|&m| m > 0).ok_or_else(|| anyhow!("in_minutes must be a positive integer"))?;
-                        let base = t.request.as_ref().map_or(t.now_ms, |r| r.created_at);
-                        (base + m * 60_000).max(t.now_ms + OVERDUE_DELAY_MS)
-                    }
-                    _ => bail!("give exactly one of at or in_minutes"),
-                };
-                if next_at <= t.now_ms {
-                    bail!("{} is in the past (now is {})", fmt_local(next_at, self.tz_offset_h), fmt_local(t.now_ms, self.tz_offset_h));
-                }
-                let repeat = args.get("repeat").and_then(Value::as_str).unwrap_or("none");
-                if !["none", "daily", "weekly"].contains(&repeat) {
-                    bail!("repeat must be none, daily or weekly");
-                }
-                let by = t.request.as_ref().map_or("unknown".into(), |m| format!("{} <@{}>", m.author, m.author_id));
-                let id = self.db(|s| {
-                    if s.list_schedules(cur)?.len() >= MAX_SCHEDULES_PER_CHANNEL {
-                        return Ok(None);
-                    }
-                    s.add_schedule(cur, prompt, next_at, repeat, &by, t.now_ms).map(Some)
-                })?;
-                let id = id.ok_or_else(|| anyhow!("this channel already has {MAX_SCHEDULES_PER_CHANNEL} schedules; cancel one first"))?;
-                let when = fmt_local(next_at, self.tz_offset_h);
-                let kind = match repeat { "daily" => "毎日", "weekly" => "毎週", _ => "1回" };
-                let shown = truncate(&prompt.replace('\n', " "), NOTICE_PROMPT_CHARS);
-                let mut v = json!({"ok": true, "id": id, "at": when, "repeat": repeat});
-                self.notice(t, cur, &format!("⏰ スケジュール登録 #{id}: {when} ({kind})\n> {shown}"), &mut v).await;
-                Ok(v)
-            }
-            "list_schedules" => {
-                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
-                let list: Vec<Value> = self
-                    .db(|s| s.list_schedules(cur))?
-                    .into_iter()
-                    .map(|s| {
-                        json!({"id": s.id, "at": fmt_local(s.next_at, self.tz_offset_h), "repeat": s.repeat,
-                               "prompt": s.prompt, "created_by": s.created_by})
-                    })
-                    .collect();
-                Ok(json!({"schedules": list}))
-            }
-            "cancel_schedule" => {
-                let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
-                let id = req_id(&args, "id")?;
-                if !self.db(|s| s.cancel_schedule(id as i64, cur))? {
-                    bail!("no schedule {id} in this channel");
-                }
-                let mut v = json!({"ok": true});
-                self.notice(t, cur, &format!("🗑️ スケジュール削除 #{id}"), &mut v).await;
-                Ok(v)
-            }
-            "update_notes" => {
-                let text = req_str(&args, "text")?;
-                self.db(|s| s.set_kv("notes", text))?;
-                t.ended = true;
-                Ok(json!({"ok": true}))
-            }
-            "done" => {
-                if let Some(why) = t.refuse_end() {
-                    bail!(why);
-                }
-                t.ended = true;
-                Ok(json!({"ok": true}))
-            }
-            _ => unreachable!("every schema name is matched above"),
-        }
     }
 }
 
