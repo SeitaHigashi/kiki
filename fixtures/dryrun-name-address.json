@@ -1,0 +1,8 @@
+{
+  "channel_id": 100,
+  "bot_name": "ルナ",
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0,
+     "content": "ルナ、Rustでベクタを逆順にする方法ってある？"}
+  ]
+}

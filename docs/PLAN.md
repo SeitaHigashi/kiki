@@ -23,11 +23,12 @@ This section summarises the system as it runs today. The sections after it are t
   - schedule guard: refuses one attempt to end a scheduled turn without `send_message` (shares the once-only refusal with the mention guard)
   - schedules: current channel only, at most 20 per channel, prompt at most 1000 chars, no past times
   - bot-authored messages are ignored
+- **Identity:** the system prompt says `You are {name}`. `{name}` is the bot's member display name (server nickname → global name → username) in the channel's guild, kv `bot_name:<channel>`, else kv `bot_name` (global name), else "the bot". The gateway handler fills them on `ready` (REST `get_member`) and on `guild_member_update` for the bot itself.
 - **Reactions:** only non-ack emoji on the bot's own messages wake a tick. The ack list is 👍 ❤️ ✅ 🙏 👌 🎉 😄 😊.
 - **LLM:** `ternary-bonsai-2.5-27b` (`chat`) via llama-swap. `LLM_REASONING_EFFORT`: live runs `low`, default `none`.
 - **Verification:**
-  - 79 offline unit tests.
-  - 12 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01 with `low` (the first 10 also with `none`).
+  - 80 offline unit tests.
+  - 13 dry-run fixtures against the real LLM: all expected decisions on 2026-12-01 with `low` (the first 10 also with `none`).
   - Live on Discord since 2026-12-01: replies, follow-ups and reaction handling seen.
 
 ## Context
@@ -158,6 +159,15 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
   - Dry runs with `low` (`~/share/out/discord-agent/20261201-124658-confirm/`, 4 fixtures). Remind: `schedule(in_minutes=4320)` then `done`, stored at 12-04 14:01; the fixture request is 120 s before `now`, so this is the request time + 3 days. Weekly: `schedule(at=2026-12-07 09:00, repeat=weekly)` then `done`. Both confirmations appear in the `.log` as `[dry-run] send_message`. Mention and smalltalk are unchanged (reply and `ignore`).
 - Confirmations are sent as an embed (content empty) titled `⚙️ システム通知（自動投稿・エージェントの発言ではありません）` (`SYSTEM_NOTICE_HEADER`), colour 0x99AAB5, with the text as its description, so Discord readers can tell them from the agent. `bot_messages` stores the title + newline + text, so `context` and reflection show the same distinction. Requested by the user after the live test; the first try (a `-# ` subtext header line in plain content) was replaced at their request.
 - Not verified yet: a scheduled turn actually firing against the real LLM (no dry-run path for it) and the live checks (a 2-minute reminder; a reminder missed while the bot was stopped fires once, late, after restart).
+
+## Revision 2026-12-01: identity from the Discord nickname
+- Problem: `prompts/system.md` hard-coded "You are Muse", so the bot introduced itself as Muse whatever it was called on the server.
+- Now `{name}` in the prompt is replaced per channel (see "Identity" in the spec). The prompt also says people may address it by that name without an @mention and to treat that like a mention. `BOT_AUTHOR = "you (bot)"` (label of the bot's own messages in `context`) is unchanged.
+- Discord: on `ready`, kv `bot_name` = global name (or username); each allowed channel is resolved to its guild (`to_channel`), and `get_member(guild, bot)` gives the member display name, stored as `bot_name:<channel>`. `guild_member_update` for the bot's own user re-stores it; Discord sends that event for the current user without the privileged GUILD_MEMBERS intent, but this is not yet seen live. If it does not arrive, a nickname change takes effect on the next reconnect / restart.
+- Dry run: fixtures accept `"bot_name"`; `mention-bare` sets "ルナ"; new `dryrun-name-address` ("ルナ、Rustでベクタを逆順にする方法ってある？", no @mention).
+- Dry runs with `low` (`~/share/out/discord-agent/20261201-140604/`): all 13 fixtures kept their expected decisions; name-address → a reply with `reverse()` / `iter().rev()`; no output mentions "Muse". Ad-hoc "<@999> あなたの名前は？" with `bot_name` ルナ → "ルナです！" (`adhoc-whats-your-name.out`).
+- Not verified yet: live (log line `bot name` with the real nickname per guild; a nickname change picked up without restart).
+- Not done: a name-only address does not set `mentions_me`, so it gets the normal 3 s debounce and no mention guard. Add a name match in `to_msg` if the model misses such messages live.
 
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).

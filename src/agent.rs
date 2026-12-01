@@ -171,7 +171,10 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
     fn system_prompt(&self, channel: u64) -> Result<String> {
-        let mut p = SYSTEM_PROMPT.to_string();
+        // Discord nickname of the bot in this channel's server (set by the gateway handler),
+        // else its global name.
+        let name = self.db(|s| Ok(s.get_kv(&format!("bot_name:{channel}"))?.or(s.get_kv("bot_name")?)))?;
+        let mut p = SYSTEM_PROMPT.replace("{name}", name.as_deref().unwrap_or("the bot"));
         if let Some(notes) = self.db(|s| s.get_kv("notes"))? {
             p.push_str("\n# Learned notes (from your own reflection)\n");
             p.push_str(&notes);
@@ -807,6 +810,19 @@ mod loop_tests {
         let user = reqs[0][1].content.as_deref().unwrap();
         assert!(user.contains("2 unread") && user.contains("channel 20"), "{user}");
         assert!(!user.contains("10"), "{user}");
+    }
+
+    #[tokio::test]
+    async fn system_prompt_uses_the_channel_nickname() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        let system = |a: &Agent<ScriptedLlm, FakeDiscord>, ch| a.system_prompt(ch).unwrap();
+        assert!(system(&a, 10).starts_with("You are the bot,"));
+        a.store.lock().unwrap().set_kv("bot_name", "global").unwrap();
+        a.store.lock().unwrap().set_kv("bot_name:10", "ニック").unwrap();
+        assert!(system(&a, 10).starts_with("You are ニック,"));
+        assert!(system(&a, 20).starts_with("You are global,"), "no nickname -> global name");
+        assert!(!system(&a, 10).contains("{name}") && !system(&a, 10).contains("Muse"));
     }
 
     #[tokio::test]

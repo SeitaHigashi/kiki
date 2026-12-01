@@ -5,6 +5,11 @@ turn the local LLM reads the chat through a tool (`read_chat`) and decides wheth
 reply, react, or stay quiet. It speaks with Discord's own features: replies, code blocks,
 embeds and reactions. Written in Rust and backed by a local OpenAI-compatible LLM.
 
+The bot calls itself by its Discord name: the nickname it has in each server (set it in
+Server Settings → Members, or right-click the bot → Change Nickname), falling back to its
+global display name / username. The name is read on connect and updated when the
+nickname changes; people can address it by that name without an @mention.
+
 Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUDE.md`.
 
 ## Setup
@@ -79,11 +84,12 @@ nix develop -c sqlite3 -readonly discord-agent.db "SELECT * FROM schedules;"
 This seeds the messages from the fixture, runs one turn against the configured LLM, and
 prints the tool calls. Nothing is sent to Discord. There is one fixture per behaviour:
 mention, celebration, smalltalk, burst, followup, xchan-isolation, xchan-reference,
-reaction-question, mention-bare, mention-unanswerable, schedule-remind and
+reaction-question, mention-bare, mention-unanswerable, name-address, schedule-remind and
 schedule-weekly. After changing the prompt or a tool, run all of them and keep the outputs
 in `~/share/out/discord-agent/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
 (local time at `TZ_OFFSET_HOURS`) to pin the clock; otherwise the real time is used. The
-dry run also prints any schedules the turn stored.
+dry run also prints any schedules the turn stored. `"bot_name": "..."` sets the bot's
+name (default "the bot").
 
 ## Test
 
