@@ -3,7 +3,7 @@
 ## Current spec (as of 2026-12-01)
 This section summarises the system as it runs today. The sections after it are the original plan plus dated revisions; where they disagree, this section and the latest revision win.
 
-- **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels; Ralph-style, no carried context); `max_steps` = 8. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
+- **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels; Ralph-style, no carried context); `max_steps` = 15. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
 - **Tools:**
   - `read_chat`: unread messages of this channel, burst-grouped. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel.
@@ -49,7 +49,7 @@ serenity gateway ──events──▶ SQLite inbox (messages, reactions)  ─�
 
 1. **Gateway (observe only)**: the serenity `EventHandler` writes `message` and `reaction_add` events into SQLite and calls `Notify`. It never replies itself. Messages from bots and from channels outside the allowlist are dropped.
 2. **Self-paced tick**: wakes on a Notify, debounced 3s so bursts of messages are batched, or when `next_wake_at` arrives. A mention or DM skips the debounce. The model can call the `sleep(seconds)` tool to set the next wake time.
-3. **Agent loop** (per tick): the system prompt, persona, and `notes` (learned guidelines) go in fresh every tick. Conversation context is not carried between ticks: Ralph-style, all state lives in the DB. The loop calls `/chat/completions` with tools, runs each tool call, and appends the result. It ends when the model returns no tool calls or calls `done`, or at `max_steps=8`.
+3. **Agent loop** (per tick): the system prompt, persona, and `notes` (learned guidelines) go in fresh every tick. Conversation context is not carried between ticks: Ralph-style, all state lives in the DB. The loop calls `/chat/completions` with tools, runs each tool call, and appends the result. It ends when the model returns no tool calls or calls `done`, or at `max_steps=15`.
 4. **Reflection loop**: runs on a separate timer, every 6h or after 10 bot messages. It shows the LLM its own recent messages plus the reactions and replies they got, and has it rewrite `notes` with the `update_notes` tool. The new `notes` go into the next tick's system prompt.
 
 ### Consecutive posts (連投) handling
@@ -181,6 +181,9 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
 `run_ticks` sets the bot's custom status via the gateway (`ShardMessenger::set_activity`,
 handed over in `ready`): `考え中…` while ticking, `振り返り中…` while reflecting, `待機中` when idle.
 Only sent on change. Code-driven, not an LLM tool.
+
+## Revision 2026-12-01: tool_choice required, max_steps 15
+`LLM_TOOL_CHOICE` (default `required`) is sent as `tool_choice` so a step can no longer end with plain text (`NoToolCall`). All 15 fixtures, one run each at effort low: every run ended in `Done` both with and without it; call sequences matched except celebration (react only, no reply) and xchan-reference (one extra `read_channel`). Live log over the prior 7 days: 6 `Done`, 1 `MaxSteps`, 0 `NoToolCall`. `max_steps` raised from 8 to 15. Raw data: `~/share/out/discord-agent/20261201-184008-tool-choice-fixtures/`.
 
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).

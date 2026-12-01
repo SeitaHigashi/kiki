@@ -38,12 +38,15 @@ fn tz_offset_from_env() -> Result<i32> {
 }
 
 fn llm_from_env() -> Result<OpenAiLlm> {
-    OpenAiLlm::new(
+    let mut llm = OpenAiLlm::new(
         &env_or("LLM_BASE_URL", "http://127.0.0.1:8888/v1"),
         &env_or("LLM_MODEL", "ternary-bonsai-2.5-27b"),
         // "none" disables thinking; this model also accepts low | medium | xhigh (not "high").
         &env_or("LLM_REASONING_EFFORT", "none"),
-    )
+    )?;
+    // "required" forces a tool call every step (no NoToolCall ends); "auto" restores the server default.
+    llm.tool_choice = Some(env_or("LLM_TOOL_CHOICE", "required")).filter(|v| v != "auto");
+    Ok(llm)
 }
 
 /// web_fetch is always on; web_search needs BRAVE_API_KEY.
