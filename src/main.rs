@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serenity::all::{
     ChannelId, Client, Context, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
     Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
-    TypingStartEvent, UserId,
+    TypingStartEvent, UserId, ActivityData, ShardMessenger,
 };
 use tokio::sync::Notify;
 
@@ -91,6 +91,8 @@ struct Handler {
     bot_id: AtomicU64,
     /// (allowed channel, its guild), filled on `ready`; DM channels are absent.
     channel_guilds: Mutex<Vec<(u64, u64)>>,
+    /// set in `ready` (again on reconnect); used by the tick loop to set the custom status
+    shard: Arc<Mutex<Option<ShardMessenger>>>,
 }
 
 impl Handler {
@@ -110,6 +112,7 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         self.bot_id.store(ready.user.id.get(), Ordering::Relaxed);
+        *self.shard.lock().unwrap() = Some(ctx.shard.clone());
         tracing::info!(user = %ready.user.name, "connected to Discord");
         let global = ready.user.global_name.as_deref().unwrap_or(&ready.user.name);
         if let Err(e) = self.store.lock().unwrap().set_kv("bot_name", global) {
@@ -235,11 +238,31 @@ impl DiscordOut for SerenityOut {
     }
 }
 
+/// Custom status shown in Discord; false until `ready` has handed over the shard.
+fn set_status(shard: &Mutex<Option<ShardMessenger>>, text: &str) -> bool {
+    if let Some(s) = &*shard.lock().unwrap() {
+        s.set_activity(Some(ActivityData::custom(text)));
+        return true;
+    }
+    false
+}
+
 /// Self-paced tick loop: runs a tick when the debounce window closes, the model's
 /// `sleep` wake time arrives or a schedule is due, and a reflection when one is due.
-async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc<Mutex<Debouncers>>, notify: Arc<Notify>) {
+async fn run_ticks<L: Llm, D: DiscordOut>(
+    mut agent: Agent<L, D>,
+    debouncer: Arc<Mutex<Debouncers>>,
+    notify: Arc<Notify>,
+    shard: Arc<Mutex<Option<ShardMessenger>>>,
+) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
+    let mut last = "";
+    let mut status = |text: &'static str| {
+        if text != last && set_status(&shard, text) {
+            last = text;
+        }
+    };
     loop {
         let (now, now_ms) = (Instant::now(), unix_ms());
         let wakes = agent.wake_times().unwrap_or_default();
@@ -254,6 +277,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
         }
 
         if !due.is_empty() {
+            status("考え中…");
             for ch in due {
                 debouncer.lock().unwrap().reset(ch);
                 let wake_due = wakes.iter().any(|&(c, w)| c == ch && now_ms >= w);
@@ -279,6 +303,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
             continue;
         }
         if agent.should_reflect(now_ms).unwrap_or(false) {
+            status("振り返り中…");
             match agent.reflect(now, now_ms).await {
                 Ok(o) => tracing::info!(end = ?o.end, "reflection finished"),
                 Err(e) => tracing::error!(error = %e, "reflection failed"),
@@ -294,6 +319,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(mut agent: Agent<L, D>, debouncer: Arc
         for w in wakes.iter().map(|&(_, w)| w).chain(sched) {
             next = next.min(now + Duration::from_millis((w - now_ms).max(0) as u64));
         }
+        status("待機中");
         tokio::select! {
             _ = notify.notified() => {}
             _ = tokio::time::sleep_until(next.into()) => {}
@@ -314,6 +340,7 @@ async fn run_bot() -> Result<()> {
     let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "discord-agent.db"))?));
     let debouncer = Arc::new(Mutex::new(Debouncers::default()));
     let notify = Arc::new(Notify::new());
+    let shard = Arc::new(Mutex::new(None));
 
     let handler = Handler {
         store: store.clone(),
@@ -322,6 +349,7 @@ async fn run_bot() -> Result<()> {
         allowed: allowed.clone(),
         bot_id: AtomicU64::new(0),
         channel_guilds: Mutex::default(),
+        shard: shard.clone(),
     };
     let intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
@@ -333,7 +361,7 @@ async fn run_bot() -> Result<()> {
     let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
     agent.tz_offset_h = tz_offset_from_env()?;
     agent.web = Some(web_from_env()?);
-    tokio::spawn(run_ticks(agent, debouncer, notify));
+    tokio::spawn(run_ticks(agent, debouncer, notify, shard));
     client.start().await?;
     Ok(())
 }

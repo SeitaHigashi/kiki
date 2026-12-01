@@ -177,6 +177,11 @@ Supersedes the global debounce, the global `next_wake_at`, and the optional `rea
 - Dry runs with `low` (`~/share/out/discord-agent/20261201-160403/`, 15 fixtures): new `web-fetch` → `web_fetch(blog.rust-lang.org)` → "Announcing Rust 1.100.1" (correct); new `web-search` (no key yet) → `web_fetch(www.rust-lang.org)`, redirect followed, answer 1.100.1 (correct). No other fixture called a web tool.
 - Not verified yet: `web_search` against the real Brave API (no key on this host); live.
 
+## Revision 2026-12-01: Discord custom status follows the tick loop
+`run_ticks` sets the bot's custom status via the gateway (`ShardMessenger::set_activity`,
+handed over in `ready`): `考え中…` while ticking, `振り返り中…` while reflecting, `待機中` when idle.
+Only sent on change. Code-driven, not an LLM tool.
+
 ## Backlog (not started)
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
 - **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.
