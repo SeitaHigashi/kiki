@@ -1,0 +1,11 @@
+{
+  "channel_id": 100,
+  "workspace": {
+    "shopping.txt": "牛乳\n卵 6個\n食パン\nコーヒー豆 200g\n",
+    "memo/ideas.md": "# ideas\n- kiki に天気を聞けるようにする\n"
+  },
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> ワークスペースの買い物リストに何が書いてあるか教えて"}
+  ]
+}

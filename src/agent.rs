@@ -19,8 +19,8 @@ use crate::store::{Msg, Schedule, Store};
 use crate::timing::RateLimiter;
 
 mod tools;
-use tools::tool_schemas;
-pub use tools::Web;
+use tools::{tool_schemas, SANDBOX_PROMPT};
+pub use tools::{Sandbox, Web};
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
@@ -175,12 +175,14 @@ pub struct Agent<L, D> {
     pub tz_offset_h: i32,
     /// web_search / web_fetch; None hides both tools.
     pub web: Option<Web>,
+    /// list_files / read_file in a bubblewrap sandbox; None hides them (default).
+    pub sandbox: Option<Sandbox>,
     limiter: RateLimiter,
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, limiter: RateLimiter::default() }
+        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -189,6 +191,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         // else its global name.
         let name = self.db(|s| Ok(s.get_kv(&format!("bot_name:{channel}"))?.or(s.get_kv("bot_name")?)))?;
         let mut p = SYSTEM_PROMPT.replace("{name}", name.as_deref().unwrap_or("the bot"));
+        if self.sandbox.is_some() {
+            p.push_str(SANDBOX_PROMPT);
+        }
         if let Some(notes) = self.db(|s| s.get_kv("notes"))? {
             p.push_str("\n# Learned notes (from your own reflection)\n");
             p.push_str(&notes);
@@ -257,7 +262,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, mut t: Turn, system: String, user: String) -> Result<Outcome> {
-        let tools = tool_schemas(t.mode, self.web.as_ref());
+        let tools = tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref());
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
         for _ in 0..self.max_steps {
             let reply = self.llm.chat(&msgs, &tools).await?;

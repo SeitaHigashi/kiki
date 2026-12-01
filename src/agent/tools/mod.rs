@@ -2,10 +2,12 @@
 
 mod control;
 mod read;
+mod sandbox;
 mod schedule;
 mod web;
 mod write;
 
+pub use sandbox::{Sandbox, PROMPT as SANDBOX_PROMPT};
 pub use web::Web;
 
 use anyhow::{anyhow, bail, Result};
@@ -29,9 +31,9 @@ fn id(d: &str) -> Value {
     json!({"type": "string", "description": d})
 }
 
-pub fn tool_schemas(mode: Mode, web: Option<&Web>) -> Vec<Value> {
+pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) -> Vec<Value> {
     match mode {
-        Mode::Tick => [read::schemas(), web::schemas(web), write::schemas(), control::schemas(), schedule::schemas(), vec![control::done_schema(mode)]].concat(),
+        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(), control::schemas(), schedule::schemas(), vec![control::done_schema(mode)]].concat(),
         Mode::Reflection => vec![control::update_notes_schema(), control::done_schema(mode)],
     }
 }
@@ -57,7 +59,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub(super) async fn run_tool(&mut self, t: &mut Turn, name: &str, raw: &str) -> Result<Value> {
-        if !tool_schemas(t.mode, self.web.as_ref()).iter().any(|s| s["function"]["name"] == name) {
+        if !tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref()).iter().any(|s| s["function"]["name"] == name) {
             bail!("unknown tool: {name}");
         }
         let args: Value = if raw.trim().is_empty() {
@@ -75,6 +77,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "read_history" => self.read_history(t, &args).await,
             "web_search" => self.web_search(t, &args).await,
             "web_fetch" => self.web_fetch(t, &args).await,
+            "list_files" => self.list_files(t, &args).await,
+            "read_file" => self.read_file(t, &args).await,
             "send_message" => self.send_message(t, &args).await,
             "add_reaction" => self.add_reaction(t, &args).await,
             "ignore" => self.ignore(t, &args).await,

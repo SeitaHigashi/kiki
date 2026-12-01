@@ -18,7 +18,7 @@ use serenity::all::{
 };
 use tokio::sync::Notify;
 
-use agent::{Agent, DiscordOut, Embed, Web};
+use agent::{Agent, DiscordOut, Embed, Sandbox, Web};
 use llm::{Llm, OpenAiLlm};
 use store::{Msg, Store};
 use timing::Debouncers;
@@ -52,6 +52,38 @@ fn llm_from_env() -> Result<OpenAiLlm> {
 /// web_fetch is always on; web_search needs BRAVE_API_KEY.
 fn web_from_env() -> Result<Web> {
     Web::new(std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.is_empty()))
+}
+
+/// Off unless SANDBOX_ENABLE=1 (or a dry-run fixture brings its own `workspace`).
+/// Fails closed: if bwrap, the tool closure or a probe run is missing/failing, the tools stay hidden.
+async fn sandbox_from_env(workspace: Option<std::path::PathBuf>) -> Option<Sandbox> {
+    if workspace.is_none() && env_or("SANDBOX_ENABLE", "0") != "1" {
+        return None;
+    }
+    let make = async {
+        // Runtime env wins; the Nix package bakes its own store paths in at build time.
+        let get = |k: &str, built: Option<&str>| {
+            std::env::var(k).ok().filter(|v| !v.is_empty()).or(built.map(String::from)).with_context(|| format!("{k} is not set"))
+        };
+        let bwrap = get("KIKI_BWRAP", option_env!("KIKI_BWRAP"))?;
+        let tools = get("KIKI_SANDBOX_TOOLS", option_env!("KIKI_SANDBOX_TOOLS"))?;
+        let closure = get("KIKI_SANDBOX_CLOSURE", option_env!("KIKI_SANDBOX_CLOSURE"))?;
+        let ws = match workspace {
+            Some(w) => w,
+            None => match std::env::var("SANDBOX_DIR").ok().filter(|v| !v.is_empty()) {
+                Some(d) => d.into(),
+                None => std::path::PathBuf::from(std::env::var("HOME").context("HOME is not set")?).join(".local/state/kiki/workspace"),
+            },
+        };
+        let s = Sandbox::new(bwrap.into(), tools.into(), std::path::Path::new(&closure), ws.clone())?;
+        let o = s.run(&["true"]).await?;
+        if o.code != Some(0) {
+            bail!("probe run failed: {}", o.stderr.trim());
+        }
+        tracing::info!(workspace = %ws.display(), "sandbox on (read-only workspace)");
+        anyhow::Ok(s)
+    };
+    make.await.map_err(|e| tracing::warn!(error = %format!("{e:#}"), "sandbox disabled")).ok()
 }
 
 fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
@@ -372,6 +404,7 @@ async fn run_bot() -> Result<()> {
     let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
     agent.tz_offset_h = tz_offset_from_env()?;
     agent.web = Some(web_from_env()?);
+    agent.sandbox = sandbox_from_env(None).await;
     tokio::spawn(run_ticks(agent, debouncer, notify, shard));
     client.start().await?;
     Ok(())
@@ -395,6 +428,8 @@ struct Fixture {
     now: Option<String>,
     /// the bot's Discord display name (seeded as kv `bot_name`)
     bot_name: Option<String>,
+    /// files (name -> content) for a fresh sandbox workspace; turns the sandbox on for this run
+    workspace: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +545,21 @@ async fn dry_run(path: &str) -> Result<()> {
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
     agent.tz_offset_h = tz;
     agent.web = Some(web_from_env()?);
+    let ws = match &fx.workspace {
+        Some(files) => {
+            let dir = std::env::temp_dir().join(format!("kiki-dryrun-ws-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            for (name, content) in files {
+                let f = dir.join(name);
+                std::fs::create_dir_all(f.parent().unwrap_or(&dir))?;
+                std::fs::write(f, content)?;
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+    agent.sandbox = sandbox_from_env(ws.clone()).await;
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());

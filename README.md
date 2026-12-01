@@ -34,6 +34,9 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
+   - `SANDBOX_ENABLE` (optional, default `0`): `1` gives the bot a read-only workspace
+     (`list_files`, `read_file`); see "Workspace" below. `SANDBOX_DIR` overrides its
+     folder (default `~/.local/state/kiki/workspace`).
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
 
 ## Run
@@ -51,6 +54,24 @@ NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/kiki > "$D/bot.log" 2>&1
   mention and was sent back once.
 - No systemd unit or NixOS module yet; see the backlog in `docs/PLAN.md`. A bot started
   from a shell stops when that shell or session ends.
+
+## Workspace (sandboxed files)
+
+With `SANDBOX_ENABLE=1` the bot can list and read files you put in the workspace folder
+(read-only for now). The bot process never opens those files itself: every call runs
+busybox inside a bubblewrap sandbox (`src/agent/tools/sandbox.rs`) that sees only the
+workspace (read-only) and busybox's own store closure. No network, an empty environment,
+no capabilities, separate pid/ipc/uts namespaces, 20 s timeout, 64 KiB output cap.
+bwrap and the tool closure are baked into the Nix package; in the dev shell they come
+from `KIKI_BWRAP`, `KIKI_SANDBOX_TOOLS`, `KIKI_SANDBOX_CLOSURE`. If anything is missing,
+or a probe run fails at startup, the log says `sandbox disabled` and the tools stay hidden.
+
+Escape checks against the real sandbox (host files, planted symlinks, `/etc`, `$HOME`,
+writes, loopback network, environment, timeout, output cap):
+
+```sh
+nix develop -c cargo test sandbox -- --ignored
+```
 
 ## Schedules (reminders and recurring posts)
 
