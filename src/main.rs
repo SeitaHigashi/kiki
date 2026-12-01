@@ -50,6 +50,24 @@ fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
     }
 }
 
+/// Stores a reaction; a pending one (non-ack, on a bot message) feeds the channel's
+/// debouncer like a non-mention message. Returns true when the tick loop should wake.
+fn apply_reaction(
+    store: &Mutex<Store>,
+    debouncer: &Mutex<Debouncers>,
+    now: Instant,
+    message: u64,
+    emoji: &str,
+    user_id: u64,
+    user: &str,
+) -> rusqlite::Result<bool> {
+    let pending = store.lock().unwrap().record_reaction(message, emoji, user_id, user)?;
+    if let Some(ch) = pending {
+        debouncer.lock().unwrap().on_message(ch, now, false);
+    }
+    Ok(pending.is_some())
+}
+
 /// Observe-only gateway handler: writes events to the store and wakes the tick loop.
 struct Handler {
     store: Arc<Mutex<Store>>,
@@ -88,8 +106,11 @@ impl EventHandler for Handler {
             ReactionType::Unicode(s) => s.clone(),
             other => other.as_data(),
         };
-        if let Err(e) = self.store.lock().unwrap().add_reaction(r.message_id.get(), &emoji, user) {
-            tracing::error!(error = %e, "storing reaction failed");
+        let name = r.member.as_ref().map_or_else(|| user.to_string(), |m| m.display_name().to_string());
+        match apply_reaction(&self.store, &self.debouncer, Instant::now(), r.message_id.get(), &emoji, user, &name) {
+            Ok(true) => self.notify.notify_one(),
+            Ok(false) => {}
+            Err(e) => tracing::error!(error = %e, "storing reaction failed"),
         }
     }
 
@@ -256,6 +277,18 @@ struct Fixture {
     /// the bot's own earlier messages (channel defaults to `channel_id`)
     #[serde(default)]
     bot_messages: Vec<FixtureBotMsg>,
+    /// reactions, applied after the bot messages through the live reaction path
+    #[serde(default)]
+    reactions: Vec<FixtureReaction>,
+}
+
+#[derive(Deserialize)]
+struct FixtureReaction {
+    user: String,
+    #[serde(default)]
+    user_id: u64,
+    emoji: String,
+    message_id: u64,
 }
 
 #[derive(Deserialize)]
@@ -307,7 +340,14 @@ impl DiscordOut for LogOut {
 }
 
 /// Seeds the fixture; returns (target channel, allowed channels).
-fn seed_fixture(fx: &Fixture, store: &Store, base: i64) -> Result<(u64, Vec<u64>)> {
+fn seed_fixture(
+    fx: &Fixture,
+    store_mx: &Mutex<Store>,
+    debouncer: &Mutex<Debouncers>,
+    now: Instant,
+    base: i64,
+) -> Result<(u64, Vec<u64>)> {
+    let store = store_mx.lock().unwrap();
     let target = fx.target_channel.unwrap_or(fx.channel_id);
     let mut allowed = vec![target];
     for m in &fx.messages {
@@ -332,16 +372,20 @@ fn seed_fixture(fx: &Fixture, store: &Store, base: i64) -> Result<(u64, Vec<u64>
     for b in &fx.bot_messages {
         store.record_bot_message(b.id, b.channel_id.unwrap_or(fx.channel_id), &b.content, base + b.at_s * 1000)?;
     }
+    drop(store);
+    for r in &fx.reactions {
+        apply_reaction(store_mx, debouncer, now, r.message_id, &r.emoji, r.user_id, &r.user)?;
+    }
     allowed.sort_unstable();
     Ok((target, allowed))
 }
 
 async fn dry_run(path: &str) -> Result<()> {
     let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
-    let store = Store::open(":memory:")?;
+    let store = Arc::new(Mutex::new(Store::open(":memory:")?));
     let now_ms = unix_ms();
-    let (target, allowed) = seed_fixture(&fx, &store, now_ms - 120_000)?;
-    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), Arc::new(Mutex::new(store)), allowed);
+    let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), now_ms - 120_000)?;
+    let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store, allowed);
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
@@ -369,8 +413,9 @@ mod fixture_tests {
     #[test]
     fn old_single_channel_fixtures_still_load() {
         let fx: Fixture = serde_json::from_str(&std::fs::read_to_string("fixtures/dryrun-burst.json").unwrap()).unwrap();
-        let store = Store::open(":memory:").unwrap();
-        let (target, allowed) = seed_fixture(&fx, &store, 0).unwrap();
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), 0).unwrap();
+        let store = store.into_inner().unwrap();
         assert_eq!((target, allowed), (100, vec![100]));
         assert_eq!(store.unread_count(Some(100)).unwrap(), 3);
     }
@@ -384,8 +429,9 @@ mod fixture_tests {
             ]}"#,
         )
         .unwrap();
-        let store = Store::open(":memory:").unwrap();
-        let (target, allowed) = seed_fixture(&fx, &store, 1000).unwrap();
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), 1000).unwrap();
+        let store = store.into_inner().unwrap();
         assert_eq!((target, allowed), (100, vec![100, 200]));
         assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
         assert_eq!(store.unread_count(Some(200)).unwrap(), 0);
@@ -401,10 +447,40 @@ mod fixture_tests {
             ], "bot_messages": [{"id": 500, "content": "a", "at_s": 10}]}"#,
         )
         .unwrap();
-        let store = Store::open(":memory:").unwrap();
-        seed_fixture(&fx, &store, 0).unwrap();
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        seed_fixture(&fx, &store, &Default::default(), Instant::now(), 0).unwrap();
+        let store = store.into_inner().unwrap();
         assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
         let ctx: Vec<(u64, i64)> = store.context(100, 10).unwrap().iter().map(|m| (m.id, m.created_at)).collect();
         assert_eq!(ctx, [(1, 0), (500, 10_000)]);
+    }
+
+    #[test]
+    fn only_non_ack_reactions_on_bot_messages_wake_the_channel() {
+        let fx: Fixture = serde_json::from_str(
+            r#"{"channel_id": 100, "messages": [
+                {"id": 1, "author_id": 7, "author": "alice", "content": "q", "read": true}
+            ], "bot_messages": [{"id": 500, "content": "a", "at_s": 10}],
+            "reactions": [
+                {"user": "alice", "emoji": "👍🏽", "message_id": 500},
+                {"user": "bob", "emoji": "❤️", "message_id": 500},
+                {"user": "bob", "emoji": "❓", "message_id": 1}
+            ]}"#,
+        )
+        .unwrap();
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        let deb = Mutex::new(Debouncers::default());
+        let t0 = Instant::now();
+        seed_fixture(&fx, &store, &deb, t0, 0).unwrap();
+        assert_eq!(store.lock().unwrap().unread_count(Some(100)).unwrap(), 0);
+        assert_eq!(deb.lock().unwrap().deadline(), None, "nothing woke");
+
+        let fx: Fixture = serde_json::from_str(&std::fs::read_to_string("fixtures/dryrun-reaction-question.json").unwrap()).unwrap();
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        seed_fixture(&fx, &store, &deb, t0, 0).unwrap();
+        let s = store.lock().unwrap();
+        assert_eq!(s.unread_count(Some(100)).unwrap(), 1, "tickable with zero unread messages");
+        assert_eq!(s.pending_reaction_count(100).unwrap(), 1);
+        assert_eq!(deb.lock().unwrap().due_channels(t0 + Duration::from_secs(3)), vec![100], "wakes like a non-mention message");
     }
 }

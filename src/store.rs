@@ -219,18 +219,23 @@ impl Store {
     }
 
     /// Stores a reaction; a non-ack reaction on a bot message also becomes pending.
-    /// Returns true when it is newly pending (the caller wakes the channel).
-    pub fn record_reaction(&self, message_id: u64, emoji: &str, user_id: u64, user: &str) -> rusqlite::Result<bool> {
+    /// Returns the bot message's channel when newly pending (the caller wakes it).
+    pub fn record_reaction(&self, message_id: u64, emoji: &str, user_id: u64, user: &str) -> rusqlite::Result<Option<u64>> {
         self.add_reaction(message_id, emoji, user_id)?;
         if is_ack_emoji(emoji) {
-            return Ok(false);
+            return Ok(None);
         }
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO pending_reactions (message_id, channel_id, emoji, user_id, user)
              SELECT id, channel_id, ?2, ?3, ?4 FROM bot_messages WHERE id = ?1",
             params![message_id as i64, emoji, user_id as i64, user],
         )?;
-        Ok(n > 0)
+        if n == 0 {
+            return Ok(None);
+        }
+        self.conn.query_row("SELECT channel_id FROM bot_messages WHERE id = ?1", params![message_id as i64], |r| {
+            r.get::<_, i64>(0).map(|c| Some(c as u64))
+        })
     }
 
     pub fn pending_reaction_count(&self, channel: u64) -> rusqlite::Result<usize> {
@@ -465,7 +470,7 @@ mod tests {
         let s = Store::open(":memory:").unwrap();
         s.record_bot_message(500, 10, "done", 0).unwrap();
         for e in ["👍", "❤️", "❤", "✅", "🙏", "👌", "🎉", "😄", "😊", "👍🏽", "🙏🏻"] {
-            assert!(!s.record_reaction(500, e, 7, "alice").unwrap(), "{e} must not wake");
+            assert_eq!(s.record_reaction(500, e, 7, "alice").unwrap(), None, "{e} must not wake");
         }
         assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
         assert_eq!(s.reactions(500).unwrap()[0], ("👍".to_string(), 1), "still stored as a reaction");
@@ -475,8 +480,8 @@ mod tests {
     fn question_on_bot_message_is_pending_and_counts_as_unread() {
         let s = Store::open(":memory:").unwrap();
         s.record_bot_message(500, 10, "`Arc<Mutex<T>>` で共有できます", 0).unwrap();
-        assert!(s.record_reaction(500, "❓", 7, "alice").unwrap());
-        assert!(!s.record_reaction(500, "❓", 7, "alice").unwrap(), "duplicate event wakes nothing");
+        assert_eq!(s.record_reaction(500, "❓", 7, "alice").unwrap(), Some(10));
+        assert_eq!(s.record_reaction(500, "❓", 7, "alice").unwrap(), None, "duplicate event wakes nothing");
         assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "tickable with zero unread messages");
         assert_eq!(s.unread_count(None).unwrap(), 1);
         assert_eq!(s.unread_count(Some(11)).unwrap(), 0);
@@ -495,7 +500,7 @@ mod tests {
         let s = Store::open(":memory:").unwrap();
         s.insert_message(&msg(1, 8, 0, "hi")).unwrap();
         s.mark_read(&[1]).unwrap();
-        assert!(!s.record_reaction(1, "❓", 7, "alice").unwrap());
+        assert_eq!(s.record_reaction(1, "❓", 7, "alice").unwrap(), None);
         assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
         assert_eq!(s.reactions(1).unwrap(), vec![("❓".to_string(), 1)]);
     }
@@ -522,7 +527,7 @@ mod tests {
         }
         let s = Store::open(path.to_str().unwrap()).unwrap();
         assert_eq!(s.unread_count(Some(10)).unwrap(), 0, "old reactions are not replayed");
-        assert!(s.record_reaction(500, "🤔", 7, "alice").unwrap());
+        assert_eq!(s.record_reaction(500, "🤔", 7, "alice").unwrap(), Some(10));
         assert_eq!(s.unread_count(Some(10)).unwrap(), 1);
         drop(s);
         std::fs::remove_file(&path).unwrap();

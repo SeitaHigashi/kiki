@@ -1,0 +1,13 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "複数スレッドから同じVecを書き換えたいんですが、Rustだとどうすれば？"}
+  ],
+  "bot_messages": [
+    {"id": 500, "at_s": 10, "content": "`Arc<Mutex<T>>` で共有できます"}
+  ],
+  "reactions": [
+    {"user": "alice", "user_id": 7, "emoji": "❓", "message_id": 500}
+  ]
+}

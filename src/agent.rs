@@ -804,7 +804,7 @@ mod dispatch_tests {
         {
             let s = a.store.lock().unwrap();
             s.record_bot_message(500, 10, &format!("`Arc<Mutex<T>>` {}", "あ".repeat(300)), 0).unwrap();
-            assert!(s.record_reaction(500, "❓", 7, "alice").unwrap());
+            assert_eq!(s.record_reaction(500, "❓", 7, "alice").unwrap(), Some(10));
         }
         // the pending reaction alone shows up as new_unread
         assert_eq!(run(&mut a, &mut t, "done", "{}").await["new_unread"], 1);
