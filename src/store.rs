@@ -27,7 +27,39 @@ CREATE TABLE IF NOT EXISTS bot_messages (
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_reactions (
+    message_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    emoji TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    user TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, emoji, user_id)
+);
 ";
+
+/// Acknowledgement emoji: stored as reactions but never wake the agent.
+const ACK_EMOJI: &[&str] = &["👍", "❤️", "✅", "🙏", "👌", "🎉", "😄", "😊"];
+
+/// Strips variation selectors (U+FE0F) and skin tones (U+1F3FB..U+1F3FF).
+fn normalize_emoji(e: &str) -> String {
+    e.chars().filter(|c| *c != '\u{FE0F}' && !('\u{1F3FB}'..='\u{1F3FF}').contains(c)).collect()
+}
+
+pub fn is_ack_emoji(e: &str) -> bool {
+    let e = normalize_emoji(e);
+    ACK_EMOJI.iter().any(|a| normalize_emoji(a) == e)
+}
+
+/// A reaction on one of the bot's messages that the agent has not seen yet.
+#[derive(Debug)]
+pub struct PendingReaction {
+    pub user: String,
+    pub emoji: String,
+    pub message_id: u64,
+    /// content of the bot message that was reacted to
+    pub content: String,
+}
 
 /// An incoming message. Snowflakes fit in i64; `created_at` is unix ms.
 #[derive(Debug, Clone, PartialEq)]
@@ -160,9 +192,11 @@ impl Store {
         rows.collect()
     }
 
+    /// Unread messages plus unseen pending reactions.
     pub fn unread_count(&self, channel: Option<u64>) -> rusqlite::Result<usize> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE read = 0 AND (?1 IS NULL OR channel_id = ?1)",
+            "SELECT (SELECT COUNT(*) FROM messages WHERE read = 0 AND (?1 IS NULL OR channel_id = ?1))
+                  + (SELECT COUNT(*) FROM pending_reactions WHERE seen = 0 AND (?1 IS NULL OR channel_id = ?1))",
             params![channel.map(|c| c as i64)],
             |r| r.get::<_, i64>(0).map(|n| n as usize),
         )
@@ -182,6 +216,49 @@ impl Store {
             params![message_id as i64, emoji, user_id as i64],
         )?;
         Ok(())
+    }
+
+    /// Stores a reaction; a non-ack reaction on a bot message also becomes pending.
+    /// Returns true when it is newly pending (the caller wakes the channel).
+    pub fn record_reaction(&self, message_id: u64, emoji: &str, user_id: u64, user: &str) -> rusqlite::Result<bool> {
+        self.add_reaction(message_id, emoji, user_id)?;
+        if is_ack_emoji(emoji) {
+            return Ok(false);
+        }
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO pending_reactions (message_id, channel_id, emoji, user_id, user)
+             SELECT id, channel_id, ?2, ?3, ?4 FROM bot_messages WHERE id = ?1",
+            params![message_id as i64, emoji, user_id as i64, user],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn pending_reaction_count(&self, channel: u64) -> rusqlite::Result<usize> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_reactions WHERE seen = 0 AND channel_id = ?1",
+            params![channel as i64],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+    }
+
+    /// Unseen pending reactions of a channel, oldest first; marks them seen.
+    pub fn take_pending_reactions(&self, channel: u64) -> rusqlite::Result<Vec<PendingReaction>> {
+        let mut st = self.conn.prepare(
+            "SELECT p.user, p.emoji, p.message_id, b.content FROM pending_reactions p
+             JOIN bot_messages b ON b.id = p.message_id
+             WHERE p.seen = 0 AND p.channel_id = ?1 ORDER BY p.rowid",
+        )?;
+        let rows = st.query_map(params![channel as i64], |r| {
+            Ok(PendingReaction {
+                user: r.get(0)?,
+                emoji: r.get(1)?,
+                message_id: r.get::<_, i64>(2)? as u64,
+                content: r.get(3)?,
+            })
+        })?;
+        let out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.conn.execute("UPDATE pending_reactions SET seen = 1 WHERE seen = 0 AND channel_id = ?1", params![channel as i64])?;
+        Ok(out)
     }
 
     /// (emoji, count) for one message, in first-seen order.
@@ -381,5 +458,73 @@ mod tests {
         b.channel_id = 11;
         let blocks = group_bursts(vec![msg(1, 7, 0, "a"), b]);
         assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn ack_emoji_on_bot_message_is_not_pending() {
+        let s = Store::open(":memory:").unwrap();
+        s.record_bot_message(500, 10, "done", 0).unwrap();
+        for e in ["👍", "❤️", "❤", "✅", "🙏", "👌", "🎉", "😄", "😊", "👍🏽", "🙏🏻"] {
+            assert!(!s.record_reaction(500, e, 7, "alice").unwrap(), "{e} must not wake");
+        }
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
+        assert_eq!(s.reactions(500).unwrap()[0], ("👍".to_string(), 1), "still stored as a reaction");
+    }
+
+    #[test]
+    fn question_on_bot_message_is_pending_and_counts_as_unread() {
+        let s = Store::open(":memory:").unwrap();
+        s.record_bot_message(500, 10, "`Arc<Mutex<T>>` で共有できます", 0).unwrap();
+        assert!(s.record_reaction(500, "❓", 7, "alice").unwrap());
+        assert!(!s.record_reaction(500, "❓", 7, "alice").unwrap(), "duplicate event wakes nothing");
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "tickable with zero unread messages");
+        assert_eq!(s.unread_count(None).unwrap(), 1);
+        assert_eq!(s.unread_count(Some(11)).unwrap(), 0);
+        assert_eq!(s.pending_reaction_count(10).unwrap(), 1);
+
+        let p = s.take_pending_reactions(10).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].user.as_str(), p[0].emoji.as_str(), p[0].message_id), ("alice", "❓", 500));
+        assert_eq!(p[0].content, "`Arc<Mutex<T>>` で共有できます");
+        assert!(s.take_pending_reactions(10).unwrap().is_empty(), "taken means seen");
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
+    }
+
+    #[test]
+    fn reaction_on_a_user_message_is_not_pending() {
+        let s = Store::open(":memory:").unwrap();
+        s.insert_message(&msg(1, 8, 0, "hi")).unwrap();
+        s.mark_read(&[1]).unwrap();
+        assert!(!s.record_reaction(1, "❓", 7, "alice").unwrap());
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 0);
+        assert_eq!(s.reactions(1).unwrap(), vec![("❓".to_string(), 1)]);
+    }
+
+    #[test]
+    fn opens_a_db_with_the_old_schema() {
+        let path = std::env::temp_dir().join(format!("discord-agent-old-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, author_id INTEGER NOT NULL,
+                   author TEXT NOT NULL, content TEXT NOT NULL, reply_to INTEGER, created_at INTEGER NOT NULL,
+                   mentions_me INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE reactions (message_id INTEGER NOT NULL, emoji TEXT NOT NULL, user_id INTEGER NOT NULL,
+                   PRIMARY KEY (message_id, emoji, user_id));
+                 CREATE TABLE bot_messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, content TEXT NOT NULL,
+                   created_at INTEGER NOT NULL);
+                 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO bot_messages VALUES (500, 10, 'old reply', 0);
+                 INSERT INTO reactions VALUES (500, '❓', 7);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 0, "old reactions are not replayed");
+        assert!(s.record_reaction(500, "🤔", 7, "alice").unwrap());
+        assert_eq!(s.unread_count(Some(10)).unwrap(), 1);
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
     }
 }
