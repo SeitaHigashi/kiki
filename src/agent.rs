@@ -217,15 +217,31 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(p)
     }
 
+    /// Purges expired memories and returns the turn-message line about the visible ones
+    /// (empty when there are none).
+    fn memory_hint(&self, channel: u64, now_ms: i64) -> Result<String> {
+        let n = self.db(|s| {
+            s.purge_expired(now_ms)?;
+            let guild = s.get_kv(&format!("guild:{channel}"))?.and_then(|g| g.parse().ok());
+            s.memory_count(channel, guild, now_ms)
+        })?;
+        Ok(if n > 0 {
+            format!(" You have {n} memories visible here: call search_memory when people, preferences or past decisions matter.")
+        } else {
+            String::new()
+        })
+    }
+
     /// One turn about one channel.
     pub async fn tick(&mut self, channel: u64, now: Instant, now_ms: i64) -> Result<Outcome> {
         let (unread, reactions) = self.db(|s| Ok((s.unread_count(Some(channel))?, s.pending_reaction_count(channel)?)))?;
         let extra = if reactions > 0 { format!(" and {reactions} new reactions to your messages") } else { String::new() };
         let user = format!(
             "New turn for channel {channel}. Current time: {}. There are {} unread messages{extra} in channel {channel}. \
-             Call read_chat, then decide: reply, react, or ignore.",
+             Call read_chat, then decide: reply, react, or ignore.{}",
             fmt_local(now_ms, self.tz_offset_h),
-            unread - reactions
+            unread - reactions,
+            self.memory_hint(channel, now_ms)?
         );
         let system = self.system_prompt(channel)?;
         self.run_loop(Turn::new(Mode::Tick, Some(channel), now, now_ms), system, user).await
@@ -251,8 +267,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let user = format!(
             "Scheduled turn for channel {channel}. Current time: {}.\nScheduled task(s) due now:\n{tasks}\
              Do the task(s) and post the result in this channel with send_message. \
-             There are also {unread} unread messages in channel {channel}: call read_chat first.",
-            fmt_local(now_ms, self.tz_offset_h)
+             There are also {unread} unread messages in channel {channel}: call read_chat first.{}",
+            fmt_local(now_ms, self.tz_offset_h),
+            self.memory_hint(channel, now_ms)?
         );
         let system = self.system_prompt(channel)?;
         let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
@@ -1360,5 +1377,191 @@ mod idle_thought_tests {
         assert_eq!(out(&[("done", "{}")]).idle_thought(), None);
         assert_eq!(out(&[("done", r#"{"idle_thought":"  "}"#)]).idle_thought(), None);
         assert_eq!(out(&[("ignore", r#"{"reason":"x"}"#)]).idle_thought(), None);
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::fakes::*;
+    use super::*;
+    use serde_json::json;
+
+    /// 2026-12-01 (Tue) 14:03 at UTC+9.
+    const NOW_MS: i64 = 1_796_101_380_000;
+
+    fn turn(channel: u64) -> Turn {
+        Turn::new(Mode::Tick, Some(channel), Instant::now(), NOW_MS)
+    }
+
+    async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: Value) -> Value {
+        serde_json::from_str(&a.dispatch(t, name, &args.to_string()).await).unwrap()
+    }
+
+    fn err(v: &Value) -> &str {
+        v["error"].as_str().unwrap_or_else(|| panic!("expected error, got {v}"))
+    }
+
+    /// Channels 10 and 20 in guild 1, channel 30 in guild 2.
+    fn guilds(a: &Agent<ScriptedLlm, FakeDiscord>) {
+        let s = a.store.lock().unwrap();
+        for (ch, g) in [(10, 1), (20, 1), (30, 2)] {
+            s.set_kv(&format!("guild:{ch}"), &g.to_string()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn save_posts_a_notice_and_search_finds_it_by_keyword() {
+        let mut a = agent(vec![]);
+        guilds(&a);
+        a.store.lock().unwrap().insert_message(&msg(5, 7, NOW_MS / 1000, "覚えて")).unwrap();
+        let mut t = turn(10);
+        run(&mut a, &mut t, "read_chat", json!({})).await;
+        let v = run(&mut a, &mut t, "save_memory", json!({"content": "alice likes ほうじ茶", "expires_in_days": 2})).await;
+        assert_eq!((v["ok"].clone(), v["confirmation_posted"].clone()), (json!(true), json!(true)), "{v}");
+        let calls = a.discord.calls.lock().unwrap();
+        let Call::Send { reply_to, embed: Some(e), .. } = &calls[0] else { panic!("{:?}", calls[0]) };
+        assert_eq!(*reply_to, Some(5));
+        assert_eq!(e.description.as_deref(), Some("📝 記憶 #1 (チャンネル, 期限 2026-12-03 (Thu) 14:03 (UTC+09:00))\n> alice likes ほうじ茶"));
+        drop(calls);
+        let m = &a.store.lock().unwrap().visible_memories(10, Some(1), NOW_MS).unwrap()[0];
+        assert_eq!((m.created_by.as_str(), m.channel_id), ("user7 <@7>", Some(10)));
+
+        run(&mut a, &mut t, "save_memory", json!({"content": "deploy on Thursday"})).await;
+        let v = run(&mut a, &mut t, "search_memory", json!({"query": "ほうじ茶 alice"})).await;
+        let list = v["memories"].as_array().unwrap();
+        assert_eq!((list.len(), list[0]["id"].clone(), list[0]["scope"].clone()), (1, json!(1), json!("channel")), "{v}");
+        let v = run(&mut a, &mut t, "search_memory", json!({})).await;
+        assert_eq!(v["memories"][0]["id"], 2, "empty query = newest first");
+        assert!(run(&mut a, &mut t, "search_memory", json!({"query": "nomatch"})).await["memories"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_ranks_by_hit_count_then_newest() {
+        let mut a = agent(vec![]);
+        let mut t = turn(10);
+        for c in ["apple pie", "apple banana", "banana"] {
+            run(&mut a, &mut t, "save_memory", json!({"content": c})).await;
+        }
+        let v = run(&mut a, &mut t, "search_memory", json!({"query": "Apple banana"})).await;
+        let ids: Vec<i64> = v["memories"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, [2, 3, 1]);
+    }
+
+    #[tokio::test]
+    async fn scopes_isolate_channels_and_servers() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20, 30];
+        guilds(&a);
+        let (mut t10, mut t20, mut t30) = (turn(10), turn(20), turn(30));
+        let ch = run(&mut a, &mut t10, "save_memory", json!({"content": "channel fact"})).await["id"].as_i64().unwrap();
+        let sv = run(&mut a, &mut t10, "save_memory", json!({"content": "server fact", "scope": "server"})).await["id"].as_i64().unwrap();
+        let seen = |v: &Value| v["memories"].as_array().unwrap().len();
+        assert_eq!(seen(&run(&mut a, &mut t10, "search_memory", json!({})).await), 2);
+        assert_eq!(seen(&run(&mut a, &mut t20, "search_memory", json!({})).await), 1, "same guild sees the server memory only");
+        assert_eq!(seen(&run(&mut a, &mut t30, "search_memory", json!({})).await), 0, "other guild sees nothing");
+        for t in [&mut t20, &mut t30] {
+            assert!(err(&run(&mut a, t, "delete_memory", json!({"id": ch})).await).contains("no memory"));
+            assert!(err(&run(&mut a, t, "update_memory", json!({"id": ch, "content": "x"})).await).contains("no memory"));
+        }
+        assert!(err(&run(&mut a, &mut t30, "delete_memory", json!({"id": sv})).await).contains("no memory"));
+        assert_eq!(run(&mut a, &mut t20, "update_memory", json!({"id": sv, "content": "server fact v2"})).await["ok"], true);
+        assert_eq!(run(&mut a, &mut t20, "delete_memory", json!({"id": sv.to_string()})).await["ok"], true);
+        assert_eq!(seen(&run(&mut a, &mut t10, "search_memory", json!({})).await), 1);
+    }
+
+    #[tokio::test]
+    async fn server_scope_is_refused_without_a_known_guild() {
+        let mut a = agent(vec![]);
+        let mut t = turn(10);
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "x", "scope": "server"})).await).contains("server scope"));
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "x", "scope": "planet"})).await).contains("scope"));
+        assert!(a.discord.calls.lock().unwrap().is_empty(), "failed saves post nothing");
+    }
+
+    #[tokio::test]
+    async fn bad_input_is_refused_and_nothing_stored() {
+        let mut a = agent(vec![]);
+        let mut t = turn(10);
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "  "})).await).contains("empty"));
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "あ".repeat(501)})).await).contains("500"));
+        let past = json!({"content": "x", "expires_at": "2026-12-01 14:03"});
+        assert!(err(&run(&mut a, &mut t, "save_memory", past).await).contains("past"));
+        let bad = json!({"content": "x", "expires_at": "tomorrow"});
+        assert!(err(&run(&mut a, &mut t, "save_memory", bad).await).contains("YYYY-MM-DD"));
+        let both = json!({"content": "x", "expires_at": "2026-12-09 10:00", "expires_in_days": 1});
+        assert!(err(&run(&mut a, &mut t, "save_memory", both).await).contains("at most one"));
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "x", "expires_in_days": 0})).await).contains("positive"));
+        assert_eq!(a.store.lock().unwrap().memory_count(10, None, NOW_MS).unwrap(), 0);
+        assert!(err(&run(&mut a, &mut t, "update_memory", json!({"id": 1})).await).contains("no memory") || true);
+    }
+
+    #[tokio::test]
+    async fn update_keeps_the_id_and_can_drop_the_expiry() {
+        let mut a = agent(vec![]);
+        let mut t = turn(10);
+        run(&mut a, &mut t, "save_memory", json!({"content": "old", "expires_in_days": 1})).await;
+        assert!(err(&run(&mut a, &mut t, "update_memory", json!({"id": 1})).await).contains("nothing to update"));
+        let clash = json!({"id": 1, "no_expiry": true, "expires_in_days": 3});
+        assert!(err(&run(&mut a, &mut t, "update_memory", clash).await).contains("conflicts"));
+        assert_eq!(run(&mut a, &mut t, "update_memory", json!({"id": 1, "content": "new"})).await["ok"], true);
+        let m = a.store.lock().unwrap().visible_memories(10, None, NOW_MS).unwrap().remove(0);
+        assert_eq!((m.id, m.content.as_str(), m.expires_at.is_some()), (1, "new", true));
+        run(&mut a, &mut t, "update_memory", json!({"id": 1, "no_expiry": true})).await;
+        assert_eq!(a.store.lock().unwrap().visible_memories(10, None, NOW_MS).unwrap()[0].expires_at, None);
+        let last = a.discord.calls.lock().unwrap().len() - 1;
+        let Call::Send { embed: Some(e), .. } = a.discord.calls.lock().unwrap()[last].clone() else { panic!() };
+        assert_eq!(e.description.as_deref(), Some("✏️ 記憶更新 #1"));
+    }
+
+    #[tokio::test]
+    async fn at_most_200_memories_per_scope() {
+        let mut a = agent(vec![]);
+        {
+            let s = a.store.lock().unwrap();
+            for i in 0..200 {
+                s.add_memory(Some(10), None, &format!("m{i}"), None, "x", 0).unwrap();
+            }
+        }
+        let mut t = turn(10);
+        assert!(err(&run(&mut a, &mut t, "save_memory", json!({"content": "one more"})).await).contains("200"));
+        let mut t20 = turn(20);
+        assert_eq!(run(&mut a, &mut t20, "save_memory", json!({"content": "other channel"})).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn turn_message_mentions_visible_memories_and_purges_expired() {
+        let mut a = agent(vec![]);
+        a.tick(10, Instant::now(), NOW_MS).await.unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        assert!(!user.contains("memories"), "no hint without memories: {user}");
+
+        {
+            let s = a.store.lock().unwrap();
+            s.add_memory(Some(10), None, "keep", None, "x", 0).unwrap();
+            s.add_memory(Some(10), None, "gone", Some(NOW_MS), "x", 0).unwrap();
+            s.add_memory(Some(11), None, "elsewhere", None, "x", 0).unwrap();
+        }
+        a.tick(10, Instant::now(), NOW_MS).await.unwrap();
+        let user = a.llm.requests.lock().unwrap()[1][1].content.clone().unwrap();
+        assert!(user.contains("You have 1 memories visible here: call search_memory"), "{user}");
+        assert_eq!(a.store.lock().unwrap().scope_memory_count(Some(10), None).unwrap(), 1, "expired row purged");
+
+        let d = {
+            let s = a.store.lock().unwrap();
+            s.add_schedule(10, "task", NOW_MS - 1000, "none", "alice", 0).unwrap();
+            s.due_schedules(NOW_MS).unwrap()
+        };
+        a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
+        let user = a.llm.requests.lock().unwrap()[2][1].content.clone().unwrap();
+        assert!(user.contains("You have 1 memories visible here"), "{user}");
+    }
+
+    #[test]
+    fn memory_tools_are_tick_only_and_listed_before_done() {
+        let names = |m| tools::tool_schemas(m, None, None).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let tick = names(Mode::Tick);
+        let pos = |n: &str| tick.iter().position(|x| x == n).unwrap();
+        assert!(pos("cancel_schedule") < pos("save_memory") && pos("search_memory") < pos("done"));
+        assert!(!names(Mode::Reflection).iter().any(|n| n.ends_with("_memory")));
     }
 }

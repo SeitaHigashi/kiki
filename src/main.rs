@@ -173,6 +173,11 @@ impl EventHandler for Handler {
             }
         }
         *self.channel_guilds.lock().unwrap() = guilds.clone();
+        for &(ch, g) in &guilds {
+            if let Err(e) = self.store.lock().unwrap().set_kv(&format!("guild:{ch}"), &g.to_string()) {
+                tracing::error!(error = %e, "storing guild failed");
+            }
+        }
         guilds.sort_unstable_by_key(|g| g.1);
         guilds.dedup_by_key(|g| g.1);
         for (_, g) in guilds {
@@ -440,6 +445,20 @@ struct Fixture {
     bot_name: Option<String>,
     /// files (name -> content) for a fresh sandbox workspace; turns the sandbox on for this run
     workspace: Option<std::collections::BTreeMap<String, String>>,
+    /// server of the target channel (seeded as kv `guild:<channel>`), enables server-scope memories
+    guild_id: Option<u64>,
+    /// pre-seeded memories
+    #[serde(default)]
+    memories: Vec<FixtureMemory>,
+}
+
+#[derive(Deserialize)]
+struct FixtureMemory {
+    content: String,
+    /// "channel" (default) or "server"
+    scope: Option<String>,
+    /// local time "YYYY-MM-DD HH:MM"
+    expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -543,6 +562,27 @@ fn seed_fixture(
     Ok((target, allowed))
 }
 
+/// Seeds the fixture's guild and memories (needs the clock and offset, unlike `seed_fixture`).
+fn seed_memories(fx: &Fixture, store: &Store, target: u64, tz: i32, now_ms: i64) -> Result<()> {
+    let guild = fx.guild_id;
+    if let Some(g) = guild {
+        store.set_kv(&format!("guild:{target}"), &g.to_string())?;
+    }
+    for m in &fx.memories {
+        let exp = match &m.expires_at {
+            Some(s) => Some(agent::parse_local(s, tz).with_context(|| format!("memory expires_at must be \"YYYY-MM-DD HH:MM\", got {s}"))?),
+            None => None,
+        };
+        let (ch, g) = match m.scope.as_deref().unwrap_or("channel") {
+            "channel" => (Some(target), None),
+            "server" => (None, Some(guild.context("a server-scope memory needs guild_id")?)),
+            other => bail!("memory scope must be channel or server, got {other}"),
+        };
+        store.add_memory(ch, g, &m.content, exp, "fixture", now_ms)?;
+    }
+    Ok(())
+}
+
 async fn dry_run(path: &str) -> Result<()> {
     let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| format!("parsing {path}"))?;
     let store = Arc::new(Mutex::new(Store::open(":memory:")?));
@@ -552,6 +592,7 @@ async fn dry_run(path: &str) -> Result<()> {
         None => unix_ms(),
     };
     let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), now_ms - 120_000)?;
+    seed_memories(&fx, &store.lock().unwrap(), target, tz, now_ms)?;
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
     agent.tz_offset_h = tz;
     agent.web = Some(web_from_env()?);
@@ -617,6 +658,18 @@ mod fixture_tests {
         }
         let fx: Fixture = serde_json::from_str(&std::fs::read_to_string("fixtures/dryrun-burst.json").unwrap()).unwrap();
         assert!(fx.now.is_none());
+    }
+
+    #[test]
+    fn memory_fixtures_load_and_seed_guild_and_memories() {
+        for case in ["save", "recall", "forget"] {
+            let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(format!("fixtures/dryrun-memory-{case}.json")).unwrap()).unwrap();
+            let store = Store::open(":memory:").unwrap();
+            seed_memories(&fx, &store, 100, 9, 0).unwrap();
+            let guild = store.get_kv("guild:100").unwrap();
+            let n = store.memory_count(100, guild.as_deref().and_then(|g| g.parse().ok()), 0).unwrap();
+            assert_eq!(n, fx.memories.len(), "{case}");
+        }
     }
 
     #[test]

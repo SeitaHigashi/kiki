@@ -2,6 +2,7 @@
 
 mod control;
 mod egress;
+mod memory;
 mod read;
 mod sandbox;
 mod schedule;
@@ -14,7 +15,7 @@ pub use web::Web;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
-use super::{Agent, DiscordOut, Mode, Turn};
+use super::{Agent, DiscordOut, Embed, Mode, Turn, SYSTEM_NOTICE_COLOR, SYSTEM_NOTICE_HEADER};
 use crate::llm::Llm;
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -34,7 +35,7 @@ fn id(d: &str) -> Value {
 
 pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) -> Vec<Value> {
     match mode {
-        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(), control::schemas(), schedule::schemas(), vec![control::done_schema(mode)]].concat(),
+        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
         Mode::Reflection => vec![control::update_notes_schema(), control::done_schema(mode)],
     }
 }
@@ -89,9 +90,34 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "schedule" => self.schedule(t, &args).await,
             "list_schedules" => self.list_schedules(t, &args).await,
             "cancel_schedule" => self.cancel_schedule(t, &args).await,
+            "save_memory" => self.save_memory(t, &args).await,
+            "update_memory" => self.update_memory(t, &args).await,
+            "delete_memory" => self.delete_memory(t, &args).await,
+            "search_memory" => self.search_memory(t, &args).await,
             "update_notes" => self.update_notes(t, &args).await,
             "done" => self.done(t, &args).await,
             _ => unreachable!("every schema name is matched above"),
+        }
+    }
+
+    /// Code-written confirmation, replying to the turn's request message. Bypasses the
+    /// rate limiter (bounded by the schedule rails and max_steps) so the model's own sends
+    /// cannot starve it. Marks the turn as having posted; the outcome goes into `v`.
+    pub(super) async fn notice(&mut self, t: &mut Turn, ch: u64, content: &str, v: &mut Value) {
+        let embed = Embed { title: Some(SYSTEM_NOTICE_HEADER.into()), description: Some(content.into()), color: Some(SYSTEM_NOTICE_COLOR) };
+        // stored with the header so `context` and reflection show it is not the agent speaking
+        let content = &format!("{SYSTEM_NOTICE_HEADER}\n{content}");
+        let reply_to = t.request.as_ref().map(|m| m.id);
+        match self.discord.send(ch, "", reply_to, Some(&embed)).await {
+            Ok(id) => {
+                t.responded = true;
+                t.sent = true;
+                if let Err(e) = self.db(|s| s.record_bot_message(id, ch, content, t.now_ms)) {
+                    tracing::error!(error = %e, "recording confirmation failed");
+                }
+                v["confirmation_posted"] = true.into();
+            }
+            Err(e) => v["confirmation_error"] = e.to_string().into(),
         }
     }
 }

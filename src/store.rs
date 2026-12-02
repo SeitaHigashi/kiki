@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS schedules (
     created_by TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER,
+    guild_id INTEGER,
+    content TEXT NOT NULL,
+    expires_at INTEGER,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ";
 
 const DAY_MS: i64 = 86_400_000;
@@ -69,6 +79,36 @@ fn schedule_from_row(r: &Row) -> rusqlite::Result<Schedule> {
         next_at: r.get(3)?,
         repeat: r.get(4)?,
         created_by: r.get(5)?,
+    })
+}
+
+/// A fact the agent keeps. Exactly one of `channel_id` (channel scope) / `guild_id`
+/// (server scope) is set; `expires_at` is unix ms, `None` = never.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memory {
+    pub id: i64,
+    pub channel_id: Option<u64>,
+    pub guild_id: Option<u64>,
+    pub content: String,
+    pub expires_at: Option<i64>,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+const MEMORY_COLS: &str = "id, channel_id, guild_id, content, expires_at, created_by, created_at";
+
+/// A memory is visible from `channel` (guild `?2`, may be NULL) at time `?3` unless expired.
+const MEMORY_VISIBLE: &str = "(channel_id = ?1 OR (?2 IS NOT NULL AND guild_id = ?2)) AND (expires_at IS NULL OR expires_at > ?3)";
+
+fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
+    Ok(Memory {
+        id: r.get(0)?,
+        channel_id: r.get::<_, Option<i64>>(1)?.map(|c| c as u64),
+        guild_id: r.get::<_, Option<i64>>(2)?.map(|g| g as u64),
+        content: r.get(3)?,
+        expires_at: r.get(4)?,
+        created_by: r.get(5)?,
+        created_at: r.get(6)?,
     })
 }
 
@@ -394,6 +434,85 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Inserts a memory in channel scope (`channel` set) or server scope (`guild` set).
+    pub fn add_memory(
+        &self,
+        channel: Option<u64>,
+        guild: Option<u64>,
+        content: &str,
+        expires_at: Option<i64>,
+        created_by: &str,
+        now_ms: i64,
+    ) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO memories (channel_id, guild_id, content, expires_at, created_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![channel.map(|c| c as i64), guild.map(|g| g as i64), content, expires_at, created_by, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Unexpired memories visible from `channel` (its own plus its guild's), newest first.
+    pub fn visible_memories(&self, channel: u64, guild: Option<u64>, now_ms: i64) -> rusqlite::Result<Vec<Memory>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {MEMORY_COLS} FROM memories WHERE {MEMORY_VISIBLE} ORDER BY id DESC"))?;
+        let rows = st.query_map(params![channel as i64, guild.map(|g| g as i64), now_ms], memory_from_row)?;
+        rows.collect()
+    }
+
+    pub fn memory_count(&self, channel: u64, guild: Option<u64>, now_ms: i64) -> rusqlite::Result<usize> {
+        self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM memories WHERE {MEMORY_VISIBLE}"),
+            params![channel as i64, guild.map(|g| g as i64), now_ms],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+    }
+
+    /// Number of memories stored in exactly this scope (for the per-scope cap).
+    pub fn scope_memory_count(&self, channel: Option<u64>, guild: Option<u64>) -> rusqlite::Result<usize> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE channel_id IS ?1 AND guild_id IS ?2",
+            params![channel.map(|c| c as i64), guild.map(|g| g as i64)],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+    }
+
+    /// Edits a memory visible from `channel` in place. `expires_at`: `None` keeps it,
+    /// `Some(None)` clears it. Returns false when there is no such visible memory.
+    pub fn update_memory(
+        &self,
+        id: i64,
+        channel: u64,
+        guild: Option<u64>,
+        content: Option<&str>,
+        expires_at: Option<Option<i64>>,
+        now_ms: i64,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE memories SET content = COALESCE(?5, content),
+                     expires_at = CASE WHEN ?6 THEN ?7 ELSE expires_at END, updated_at = ?3
+                 WHERE id = ?4 AND {MEMORY_VISIBLE}"
+            ),
+            params![channel as i64, guild.map(|g| g as i64), now_ms, id, content, expires_at.is_some(), expires_at.flatten()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Deletes a memory visible from `channel`; returns whether it existed.
+    pub fn delete_memory(&self, id: i64, channel: u64, guild: Option<u64>, now_ms: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            &format!("DELETE FROM memories WHERE id = ?4 AND {MEMORY_VISIBLE}"),
+            params![channel as i64, guild.map(|g| g as i64), now_ms, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn purge_expired(&self, now_ms: i64) -> rusqlite::Result<usize> {
+        self.conn.execute("DELETE FROM memories WHERE expires_at <= ?1", params![now_ms])
+    }
+
     /// Schedules with `next_at <= now_ms`, oldest first.
     pub fn due_schedules(&self, now_ms: i64) -> rusqlite::Result<Vec<Schedule>> {
         let mut st =
@@ -622,6 +741,42 @@ mod tests {
         assert!(s.cancel_schedule(a, 10).unwrap());
         assert!(!s.cancel_schedule(a, 10).unwrap(), "already gone");
         assert_eq!(s.list_schedules(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memories_are_visible_by_channel_or_guild_and_expire() {
+        let s = Store::open(":memory:").unwrap();
+        let a = s.add_memory(Some(10), None, "chan10", None, "alice", 0).unwrap();
+        let g = s.add_memory(None, Some(1), "guild1", Some(5_000), "alice", 0).unwrap();
+        let b = s.add_memory(Some(11), None, "chan11", None, "bob", 0).unwrap();
+        let o = s.add_memory(None, Some(2), "guild2", None, "bob", 0).unwrap();
+        let ids = |ch, gu, now| s.visible_memories(ch, gu, now).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(10, Some(1), 0), [g, a], "own channel + own guild, newest first");
+        assert_eq!(ids(11, Some(1), 0), [b, g]);
+        assert_eq!(ids(10, None, 0), [a], "no guild known: channel scope only");
+        assert_eq!(ids(12, Some(2), 0), [o]);
+        assert_eq!(s.memory_count(10, Some(1), 0).unwrap(), 2);
+        assert_eq!(ids(10, Some(1), 5_000), [a], "expires_at <= now is excluded");
+        assert_eq!(s.scope_memory_count(Some(10), None).unwrap(), 1);
+        assert_eq!(s.scope_memory_count(None, Some(1)).unwrap(), 1);
+        assert_eq!(s.purge_expired(5_000).unwrap(), 1);
+        assert_eq!(s.visible_memories(10, Some(1), 0).unwrap().len(), 1, "purged for good");
+    }
+
+    #[test]
+    fn memory_update_keeps_id_and_delete_respects_visibility() {
+        let s = Store::open(":memory:").unwrap();
+        let id = s.add_memory(Some(10), None, "old", Some(9_000), "alice", 0).unwrap();
+        assert!(!s.update_memory(id, 11, None, Some("x"), None, 1).unwrap(), "other channel");
+        assert!(s.update_memory(id, 10, None, Some("new"), None, 1).unwrap());
+        let m = &s.visible_memories(10, None, 1).unwrap()[0];
+        assert_eq!((m.id, m.content.as_str(), m.expires_at), (id, "new", Some(9_000)), "expiry kept");
+        assert!(s.update_memory(id, 10, None, None, Some(None), 2).unwrap());
+        let m = &s.visible_memories(10, None, 2).unwrap()[0];
+        assert_eq!((m.content.as_str(), m.expires_at), ("new", None), "expiry cleared, content kept");
+        assert!(!s.delete_memory(id, 11, Some(1), 3).unwrap());
+        assert!(s.delete_memory(id, 10, None, 3).unwrap());
+        assert!(!s.delete_memory(id, 10, None, 3).unwrap());
     }
 
     #[test]

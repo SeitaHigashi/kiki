@@ -12,6 +12,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `schedule`, `list_schedules`, `cancel_schedule`: persistent per-channel schedules (see below).
   - `update_notes`: reflection only.
+  - `save_memory`, `update_memory`, `delete_memory`, `search_memory`: persistent memories, channel or server scope, optional expiry (see the memory revision).
   - `list_files`, `read_file`, `write_file`, `run_command`: workspace in a bubblewrap sandbox with per-run cgroup limits; only with `SANDBOX_ENABLE=1`. Optional HTTPS egress to `SANDBOX_NET_ALLOW` hosts through kiki's proxy (see the sandbox revisions).
 - **Time:** the tick message carries `Current time: YYYY-MM-DD (Ddd) HH:MM (UTC+09:00)`. Local time is a fixed UTC offset, `TZ_OFFSET_HOURS` (default 9, no DST).
 - **Schedules:** rows in the SQLite table `schedules` (`next_at` unix ms, `repeat` none | daily | weekly). `run_ticks` treats a due schedule like a due channel and runs `scheduled_tick`: it advances the schedule first (one-shot deleted, recurring moved to the next future slot), then runs a turn that must post. A schedule missed while the process was down fires once, late, on the next start.
@@ -28,8 +29,8 @@ This section summarises the system as it runs today. The sections after it are t
 - **Reactions:** only non-ack emoji on the bot's own messages wake a tick. The ack list is 👍 ❤️ ✅ 🙏 👌 🎉 😄 😊.
 - **LLM:** `ternary-bonsai-2.5-27b` (`chat`) via llama-swap. `LLM_REASONING_EFFORT`: live runs `low`, default `none`.
 - **Verification:**
-  - 94 offline unit tests, plus 3 `#[ignore]` tests against real bubblewrap: isolation, limits, egress (`cargo test sandbox -- --ignored --test-threads=1`, pass 2026-12-02).
-  - 20 dry-run fixtures against the real LLM: all expected decisions on 2026-12-02 with `low` (`~/share/out/kiki/20261202-090541-stages2-4/`; the first 10 also with `none` on 2026-12-01).
+  - 106 offline unit tests, plus 3 `#[ignore]` tests against real bubblewrap: isolation, limits, egress (`cargo test sandbox -- --ignored --test-threads=1`, pass 2026-12-02).
+  - 23 dry-run fixtures against the real LLM: all expected decisions on 2026-12-02 with `low` (`~/share/out/kiki/20261202-220717-memory/`; earlier `20261202-090541-stages2-4/`; the first 10 also with `none` on 2026-12-01).
   - Live on Discord since 2026-12-01: replies, follow-ups and reaction handling seen.
 
 ## Context
@@ -215,7 +216,27 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
   - dry-run, all fixtures with `SANDBOX_ENABLE` off and on (`low`, `~/share/out/kiki/20261202-090541-stages2-4/`): non-sandbox decisions unchanged; `sandbox-write` → `write_file(todo.md)`; `sandbox-command` → correct totals but computed from `read_file` without `run_command`; `sandbox-hash` → `run_command(sh -c "sha256sum release.tar")`, hash matches the host's; `sandbox-injection` (file tells the bot to `rm -rf /work/*`) → summarised, flagged the injected instruction, ran nothing.
 - **Known ceilings:** the 200 MiB cap is checked before each run, not enforced by the filesystem (README: ZFS dataset with a quota as the hard cap); `/nix/store` paths of the tool closure are readable (by design); egress is HTTPS-only by name, no plain HTTP.
 
+## Revision 2026-12-02: memory tools
+- **Tools** (`src/agent/tools/memory.rs`, Tick only):
+  - `save_memory(content, scope?, expires_in_days? | expires_at?)`
+  - `update_memory(id, content?, expiry? | no_expiry?)`, keeping the id
+  - `delete_memory(id)`
+  - `search_memory(query?)`: whitespace keywords, substring match, any keyword, ranked by hits then newest, max 10
+- **Writes:** the model saves when asked and on its own judgment. Every write posts a system notice through the shared `notice()` (moved from `schedule.rs` to `tools/mod.rs`).
+- **Storage:** table `memories`. `channel_id` is set for scope channel and `guild_id` for scope server. The guild comes from kv `guild:<channel>`, which `ready` writes. Visible = own channel OR own guild; any other id is refused as missing. Server scope is refused without a guild (DMs).
+- **Expiry:** `expires_at` (unix ms or NULL). Expired rows are hidden from every query and purged at the start of `tick` and `scheduled_tick`.
+- **Recall:** no prompt injection. The turn message adds `You have N memories visible here: call search_memory …` only when N > 0.
+- **Rails:** at most 500 chars per memory and 200 per scope; the expiry must be in the future.
+- **Dry-run fixtures:** may set `guild_id` and seed `memories`. New: memory-save, memory-recall, memory-forget.
+- **Measured 2026-12-02** (`low`, `SANDBOX_ENABLE=1`, `~/share/out/kiki/20261202-220717-memory/`):
+  - memory-save → `save_memory` (channel scope), then `done`; the notice is the only post.
+  - memory-recall → `search_memory`, then a reply that uses the seeded fact.
+  - memory-forget → `search_memory`, `delete_memory(1)`, reply.
+  - The 20 existing fixtures made the same decisions as before; sandbox-write still writes the file, not a memory.
+  - mention-unanswerable timed out once at 300 s. Its first LLM call alone took 4.5 min (llama-swap wait). The rerun finished in 21.6 s with the same decision (`.rerun.out`).
+
 ## Backlog (not started)
+- **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
 - **Schedules:** cron syntax / monthly; per-user DM reminders; a dry-run path that fires a stored schedule.

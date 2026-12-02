@@ -122,6 +122,26 @@ catching up.
 nix develop -c sqlite3 -readonly kiki.db "SELECT * FROM schedules;"
 ```
 
+## Memory
+
+The model keeps facts across turns with `save_memory`, `update_memory`, `delete_memory`
+and `search_memory`. It saves when asked (`覚えておいて`) and on its own judgment; every
+write posts a system notice (`📝 記憶 #id`, `✏️ 記憶更新 #id`, `🗑️ 記憶削除 #id`).
+- Scope: `channel` (default, only that channel) or `server` (every allowed channel of the
+  same guild; refused in DMs). Other channels' and servers' memories are invisible.
+- Expiry: optional `expires_in_days` or `expires_at`; expired rows are hidden and purged
+  at the start of each turn.
+- Recall: the turn message says how many memories are visible; the model searches by
+  keyword (substring, any keyword matches, max 10). Nothing is injected into the prompt.
+- Caps: 500 characters per memory, 200 per scope.
+
+```sh
+nix develop -c sqlite3 -readonly kiki.db "SELECT * FROM memories;"
+```
+
+The guild of each channel is stored in kv `guild:<channel>` on `ready`. A dry-run fixture
+may set `"guild_id"` and seed `"memories": [{"content", "scope", "expires_at"?}]`.
+
 ## Dry run (real LLM, no Discord)
 
 ```sh
@@ -132,7 +152,7 @@ This seeds the messages from the fixture, runs one turn against the configured L
 prints the tool calls. Nothing is sent to Discord. There is one fixture per behaviour:
 mention, celebration, smalltalk, burst, followup, xchan-isolation, xchan-reference,
 reaction-question, mention-bare, mention-unanswerable, name-address, schedule-remind and
-schedule-weekly. After changing the prompt or a tool, run all of them and keep the outputs
+schedule-weekly, plus the sandbox, web and memory-save/recall/forget fixtures. After changing the prompt or a tool, run all of them and keep the outputs
 in `~/share/out/kiki/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
 (local time at `TZ_OFFSET_HOURS`) to pin the clock; otherwise the real time is used. The
 dry run also prints any schedules the turn stored. `"bot_name": "..."` sets the bot's

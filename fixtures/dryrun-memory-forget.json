@@ -1,0 +1,13 @@
+{
+  "channel_id": 100,
+  "now": "2026-12-01 14:03",
+  "guild_id": 5000,
+  "memories": [
+    {"content": "alice の好きな飲み物はほうじ茶。コーヒーは飲めない"},
+    {"content": "デプロイは毎週木曜の夜のみ、金曜は凍結。担当は田中さん"}
+  ],
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> 前に教えた飲み物の好みの件、もう変わったから忘れて"}
+  ]
+}
