@@ -1,0 +1,13 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "ガチャガチャやるのってどれくらいお金かかる？ざっくり教えて"},
+    {"id": 2, "author_id": 8, "author": "bob", "at_s": 120,
+     "content": "物理ガチャの話やで！"}
+  ],
+  "bot_messages": [
+    {"id": 500, "at_s": 60,
+     "content": "スマホのガチャゲームを作るなら、開発費は数千万〜数億円が目安です。"}
+  ]
+}

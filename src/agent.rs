@@ -25,15 +25,17 @@ pub use tools::{Sandbox, SandboxConfig, Web};
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
 Look at what you posted and how people reacted or replied. Then call update_notes with a short \
-list (at most 10 bullet points) of concrete guidelines for yourself: what worked, what to do \
-less, what people seem to want. Keep the useful parts of your current notes. If nothing \
-should change, call done.";
+list (at most 5 short bullet points) of concrete style guidelines for yourself: what worked, \
+what to do less, what people seem to want. Do not write facts about your tools, abilities, name \
+or model (they change and are given to you each turn), and no rules for one particular person. \
+Keep the useful parts of your current notes and drop the rest. If nothing should change, call done.";
 const BACKGROUND_MESSAGES: usize = 5;
 const BACKGROUND_CHARS: usize = 200;
 const REFLECT_AFTER_MS: i64 = 6 * 3_600_000;
 const REFLECT_AFTER_MESSAGES: usize = 10;
 const MENTION_REFUSAL: &str = "you were mentioned: reply or react before ending";
 const SCHEDULE_REFUSAL: &str = "this is a scheduled task: post the result with send_message before ending";
+const RESEARCH_REFUSAL: &str = "you looked something up: post what you found (or that you could not find it) with send_message before ending";
 const LATE_AFTER_MS: i64 = 60_000;
 
 /// Fixed offset (no DST). Panics outside -23..=23 h; `main` validates TZ_OFFSET_HOURS.
@@ -127,16 +129,21 @@ pub struct Turn {
     sent: bool,
     /// Scheduled turn: ending without a send_message is refused once.
     pub must_post: bool,
+    /// A web or workspace tool was called: ending without a send_message is refused once.
+    researched: bool,
+    /// web_search hit a rate limit; later searches this turn fail without a request.
+    search_limited: bool,
     end_refused: bool,
 }
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
         Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new(),
-               mentioned: false, request: None, responded: false, sent: false, must_post: false, end_refused: false }
+               mentioned: false, request: None, responded: false, sent: false, must_post: false, researched: false, search_limited: false, end_refused: false }
     }
 
-    /// Ending a scheduled turn without a post, or with an unanswered mention, is refused
+    /// Ending a scheduled turn without a post, with an unanswered mention, or after a lookup
+    /// without a post, is refused
     /// once (returns the refusal); the second attempt goes through.
     fn refuse_end(&mut self) -> Option<&'static str> {
         if self.end_refused {
@@ -148,6 +155,9 @@ impl Turn {
         } else if self.mentioned && !self.responded {
             tracing::info!("mention guard: refused ending without reply or reaction");
             MENTION_REFUSAL
+        } else if self.researched && !self.sent {
+            tracing::info!("research guard: refused ending without send_message");
+            RESEARCH_REFUSAL
         } else {
             return None;
         };
@@ -195,7 +205,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             p.push_str(SANDBOX_PROMPT);
         }
         if let Some(notes) = self.db(|s| s.get_kv("notes"))? {
-            p.push_str("\n# Learned notes (from your own reflection)\n");
+            p.push_str("\n# Learned notes (style hints from your own reflection; the tools and rules above win)\n");
             p.push_str(&notes);
             p.push('\n');
         }
@@ -1010,6 +1020,31 @@ mod mention_guard_tests {
         let (role, content) = last_of(&a, 2);
         assert_eq!(role, "tool");
         assert!(content.contains(REFUSAL), "{content}");
+    }
+
+    #[tokio::test]
+    async fn done_after_lookup_without_post_is_refused_once() {
+        let mut a = agent(vec![
+            reply(vec![call("read_chat", json!({}))]),
+            reply(vec![call("web_fetch", json!({"url": "not a url"}))]),
+            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({}))]),
+        ]);
+        a.web = Some(Web::new(None).unwrap());
+        a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "調べて")).unwrap();
+        let o = a.tick(10, Instant::now(), 0).await.unwrap();
+        assert_eq!(names(&o), ["read_chat", "web_fetch", "done", "done"]);
+        assert!(last_of(&a, 3).1.contains(RESEARCH_REFUSAL));
+    }
+
+    #[tokio::test]
+    async fn web_search_after_rate_limit_fails_without_request() {
+        let mut a = agent(vec![]);
+        a.web = Some(Web::new(Some("k".into())).unwrap());
+        let mut t = Turn::new(Mode::Tick, Some(10), Instant::now(), 0);
+        t.search_limited = true;
+        let r: Value = serde_json::from_str(&a.dispatch(&mut t, "web_search", r#"{"query":"x"}"#).await).unwrap();
+        assert!(r["error"].as_str().unwrap().contains("rate limited"), "{r}");
     }
 
     #[tokio::test]

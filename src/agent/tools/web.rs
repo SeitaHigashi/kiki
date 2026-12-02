@@ -11,6 +11,7 @@ use super::{req_str, tool};
 use crate::agent::{truncate, Agent, DiscordOut, Turn};
 use crate::llm::Llm;
 
+const SEARCH_LIMITED: &str = "search is rate limited (HTTP 429): do not search again this turn; answer with what you have";
 const FETCH_TEXT_CHARS: usize = 4000;
 const FETCH_BODY_BYTES: usize = 1 << 20;
 const MAX_REDIRECTS: usize = 3;
@@ -141,18 +142,25 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         self.web.as_ref().ok_or_else(|| anyhow!("web tools are not configured"))
     }
 
-    pub(super) async fn web_search(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
+    pub(super) async fn web_search(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let web = self.web()?;
         let key = web.brave_key.as_deref().ok_or_else(|| anyhow!("BRAVE_API_KEY is not set"))?;
         let query = req_str(args, "query")?.trim();
         if query.is_empty() {
             bail!("query is empty");
         }
+        if t.search_limited {
+            bail!("{SEARCH_LIMITED}");
+        }
         let count = args["count"].as_u64().unwrap_or(5).clamp(1, 10);
         let mut url = Url::parse("https://api.search.brave.com/res/v1/web/search")?;
         url.query_pairs_mut().append_pair("q", query).append_pair("count", &count.to_string());
         let resp = web.client.get(url).header("X-Subscription-Token", key).header("Accept", "application/json").send().await?;
         let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            t.search_limited = true;
+            bail!("{SEARCH_LIMITED}");
+        }
         if !status.is_success() {
             bail!("brave search failed: HTTP {status}");
         }

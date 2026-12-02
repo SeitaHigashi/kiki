@@ -1,0 +1,9 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 11, "channel_id": 200, "author_id": 8, "author": "bob", "at_s": 0,
+     "content": "今日のクイズ楽しかった"},
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 60,
+     "content": "別チャンネルのほうにIT関連のクイズを出して"}
+  ]
+}
