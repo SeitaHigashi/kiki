@@ -246,6 +246,13 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
 - Dry runs (`~/share/out/kiki/20261202-224041-prompt-v2/`, one run each, effort from `.env`): all 23 earlier fixtures kept their decision (reply/react/ignore/schedule). New fixtures: correction → redid the answer for physical gacha; greeting → 👋; research-post → 2 searches then a post; xchan-post-request → said it cannot post to another channel. Differences: memory-save now adds a short reply restating the fact (earlier: no reply); xchan-reference answered from the background section without `read_channel`; mention-unanswerable still has a Chinese-character slip (方法是).
 - Not done: the live kv `notes` still holds the stale lines until the next reflection rewrites them.
 
+## Revision 2026-12-02: slash commands
+- `/schedule`, `/memory`, `/web`, `/wake`, `/files` (`src/slash.rs`) run existing tools for the invoking user via `Agent::slash_command`; same validation and notices, `created_by` is the invoker, notices do not reply to a message.
+- `interaction_create` defers (ephemeral) and hands the request to `run_ticks` over an mpsc channel, so the agent keeps a single owner. Requests are served before ticks and while idle.
+- Registered per guild on `ready` (instant, unlike global commands). `/wake` and `/files` default to Manage Server.
+- Not exposed: read_*, send_message, add_reaction, ignore, done, update_notes, write_file, run_command.
+- `/wake` is named for what `sleep` does (sets the next wake time); there is no "be quiet" command.
+
 ## Backlog (not started)
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.
@@ -261,4 +268,4 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
   - A reaction that is removed and re-added after being seen does not wake the bot again.
   - Bot messages in `context` have no `reply_to`.
   - `cargo fmt` has never been applied. There is no rustfmt config, and the diff is large.
-- **Previously deferred:** exposing the tools over MCP (rmcp stdio); slash commands, voice, image generation.
+- **Previously deferred:** exposing the tools over MCP (rmcp stdio); voice, image generation.

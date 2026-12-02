@@ -1,5 +1,6 @@
 mod agent;
 mod llm;
+mod slash;
 mod split;
 mod store;
 mod timing;
@@ -15,6 +16,7 @@ use serenity::all::{
     ChannelId, Client, Context, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
     Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
     TypingStartEvent, UserId, ActivityData, ShardMessenger,
+    CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction,
 };
 use tokio::sync::Notify;
 
@@ -138,6 +140,10 @@ struct Handler {
     channel_guilds: Mutex<Vec<(u64, u64)>>,
     /// set in `ready` (again on reconnect); used by the tick loop to set the custom status
     shard: Arc<Mutex<Option<ShardMessenger>>>,
+    /// slash commands go to the tick loop, which owns the agent
+    commands: tokio::sync::mpsc::Sender<slash::Request>,
+    web_search: bool,
+    sandbox: bool,
 }
 
 impl Handler {
@@ -181,6 +187,9 @@ impl EventHandler for Handler {
         guilds.sort_unstable_by_key(|g| g.1);
         guilds.dedup_by_key(|g| g.1);
         for (_, g) in guilds {
+            if let Err(e) = GuildId::new(g).set_commands(&ctx.http, slash::commands(self.web_search, self.sandbox)).await {
+                tracing::warn!(guild = g, error = %e, "registering slash commands failed");
+            }
             match ctx.http.get_member(g.into(), ready.user.id).await {
                 Ok(m) => self.store_name(g, m.display_name()),
                 Err(e) => tracing::warn!(guild = g, error = %e, "fetching own member failed"),
@@ -223,6 +232,33 @@ impl EventHandler for Handler {
             Ok(true) => self.notify.notify_one(),
             Ok(false) => {}
             Err(e) => tracing::error!(error = %e, "storing reaction failed"),
+        }
+    }
+
+    async fn interaction_create(&self, ctx: Context, i: Interaction) {
+        let Interaction::Command(cmd) = i else { return };
+        let say = |text: &str| CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true));
+        let r = if !self.allowed.contains(&cmd.channel_id.get()) {
+            cmd.create_response(&ctx.http, say("このチャンネルでは使えません")).await
+        } else if let Some((tool, args)) = slash::to_tool(&cmd.data.name, &cmd.data.options()) {
+            // a tick may hold the agent for several seconds; Discord wants an ack within 3 s
+            if let Err(e) = cmd.defer_ephemeral(&ctx.http).await {
+                tracing::warn!(error = %e, "deferring slash command failed");
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let req = slash::Request { channel: cmd.channel_id.get(), user_id: cmd.user.id.get(), user: cmd.user.display_name().to_string(), tool, args, reply: tx };
+            tracing::info!(tool, args = %req.args, user = req.user_id, "slash command");
+            let v = match self.commands.send(req).await {
+                Ok(()) => rx.await.unwrap_or_else(|_| serde_json::json!({"error": "kiki stopped"})),
+                Err(_) => serde_json::json!({"error": "kiki stopped"}),
+            };
+            cmd.edit_response(&ctx.http, EditInteractionResponse::new().content(slash::render(&v))).await.map(|_| ())
+        } else {
+            cmd.create_response(&ctx.http, say("unknown command")).await
+        };
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "slash command response failed");
         }
     }
 
@@ -304,6 +340,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
     debouncer: Arc<Mutex<Debouncers>>,
     notify: Arc<Notify>,
     shard: Arc<Mutex<Option<ShardMessenger>>>,
+    mut commands: tokio::sync::mpsc::Receiver<slash::Request>,
 ) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
@@ -316,6 +353,11 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
     // idle status text; carries the latest tick's `idle_thought`
     let mut idle = String::from("待機中");
     loop {
+        // slash commands first: they are short and someone is waiting on them
+        while let Ok(r) = commands.try_recv() {
+            let v = agent.slash_command(r.channel, r.user_id, &r.user, r.tool, r.args, unix_ms()).await;
+            let _ = r.reply.send(v);
+        }
         let (now, now_ms) = (Instant::now(), unix_ms());
         let wakes = agent.wake_times().unwrap_or_default();
         let schedules = agent.store.lock().unwrap().due_schedules(now_ms).unwrap_or_default();
@@ -380,6 +422,10 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
         status(&idle);
         tokio::select! {
             _ = notify.notified() => {}
+            Some(r) = commands.recv() => {
+                let v = agent.slash_command(r.channel, r.user_id, &r.user, r.tool, r.args, unix_ms()).await;
+                let _ = r.reply.send(v);
+            }
             _ = tokio::time::sleep_until(next.into()) => {}
         }
     }
@@ -399,8 +445,14 @@ async fn run_bot() -> Result<()> {
     let debouncer = Arc::new(Mutex::new(Debouncers::default()));
     let notify = Arc::new(Notify::new());
     let shard = Arc::new(Mutex::new(None));
+    let web = web_from_env()?;
+    let sandbox = sandbox_from_env(None).await;
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
 
     let handler = Handler {
+        commands: cmd_tx,
+        web_search: web.brave_key.is_some(),
+        sandbox: sandbox.is_some(),
         store: store.clone(),
         debouncer: debouncer.clone(),
         notify: notify.clone(),
@@ -418,9 +470,9 @@ async fn run_bot() -> Result<()> {
     let out = SerenityOut { http: client.http.clone() };
     let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
     agent.tz_offset_h = tz_offset_from_env()?;
-    agent.web = Some(web_from_env()?);
-    agent.sandbox = sandbox_from_env(None).await;
-    tokio::spawn(run_ticks(agent, debouncer, notify, shard));
+    agent.web = Some(web);
+    agent.sandbox = sandbox;
+    tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx));
     client.start().await?;
     Ok(())
 }
