@@ -19,7 +19,11 @@
         };
         # Sandbox (src/agent/tools/sandbox.rs): the only programs the workspace tools can run,
         # and their closure, the only host paths bound into the bubblewrap sandbox.
-        sandboxTools = pkgs.buildEnv { name = "kiki-sandbox-tools"; paths = [ pkgs.busybox ]; };
+        # socat: loopback forwarder to the egress proxy socket; cacert: TLS through that proxy.
+        sandboxTools = pkgs.buildEnv {
+          name = "kiki-sandbox-tools";
+          paths = with pkgs; [ busybox ripgrep jq python3 curl socat cacert ];
+        };
         sandboxEnv = {
           KIKI_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
           KIKI_SANDBOX_TOOLS = "${sandboxTools}";
