@@ -18,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Web {
     client: reqwest::Client,
-    brave_key: Option<String>,
+    pub brave_key: Option<String>,
 }
 
 impl Web {

@@ -107,7 +107,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let embed = Embed { title: Some(SYSTEM_NOTICE_HEADER.into()), description: Some(content.into()), color: Some(SYSTEM_NOTICE_COLOR) };
         // stored with the header so `context` and reflection show it is not the agent speaking
         let content = &format!("{SYSTEM_NOTICE_HEADER}\n{content}");
-        let reply_to = t.request.as_ref().map(|m| m.id);
+        let reply_to = t.request.as_ref().map(|m| m.id).filter(|&id| id != 0); // 0: slash command, nothing to reply to
         match self.discord.send(ch, "", reply_to, Some(&embed)).await {
             Ok(id) => {
                 t.responded = true;

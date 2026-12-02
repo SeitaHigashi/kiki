@@ -20,7 +20,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      off, the bot gets disconnected right after starting with
      `Gateway closed 4014: Disallowed intent(s)`.
    - Copy the token.
-   - Invite the bot (OAuth2 URL Generator, scope `bot`) with these permissions: View
+   - Invite the bot (OAuth2 URL Generator, scopes `bot` and `applications.commands`) with these permissions: View
      Channels, Send Messages, Read Message History, Add Reactions, Embed Links.
 2. **Configure.** `cp .env.example .env`, then `chmod 600 .env` and fill in:
    - `DISCORD_TOKEN`
@@ -95,6 +95,22 @@ allowlist; the egress test needs internet):
 ```sh
 nix develop -c cargo test sandbox -- --ignored --test-threads=1
 ```
+
+## Slash commands
+
+Thin wrappers over the existing tools, for people who want to check or fix something without
+asking kiki. Registered per server on start (allowed channels only; not in DMs). Replies are
+ephemeral; the usual ⏰/📝/✏️/🗑️ notices still post to the channel.
+
+| Command | Tool |
+|---|---|
+| `/schedule list` \| `add` \| `cancel` | `list_schedules`, `schedule`, `cancel_schedule` |
+| `/memory search` \| `save` \| `update` \| `delete` | `search_memory`, `save_memory`, `update_memory`, `delete_memory` |
+| `/web fetch` \| `search` | `web_fetch`, `web_search` (search only with `BRAVE_API_KEY`) |
+| `/wake minutes` (Manage Server) | `sleep`: makes kiki look at the channel again after N minutes |
+| `/files list` \| `read` (Manage Server, sandbox on) | `list_files`, `read_file` |
+
+Commands queue behind a running tick, so a reply can take a few seconds.
 
 ## Schedules (reminders and recurring posts)
 

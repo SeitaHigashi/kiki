@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::json;
-#[cfg(test)]
 use serde_json::Value;
 
 #[cfg(test)]
@@ -392,6 +391,16 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             v["new_unread"] = unread.into();
         }
         v.to_string()
+    }
+
+    /// Runs one tool for a user's slash command, outside any tick. The invoking user stands
+    /// in as the request, so `schedule` records them as `created_by`.
+    pub async fn slash_command(&mut self, channel: u64, user_id: u64, user: &str, tool: &str, args: Value, now_ms: i64) -> Value {
+        let mut t = Turn::new(Mode::Tick, Some(channel), Instant::now(), now_ms);
+        t.request = Some(Msg { id: 0, channel_id: channel, author_id: user_id, author: user.into(), content: String::new(),
+                               reply_to: None, created_at: now_ms, mentions_me: false });
+        let r = if self.allowed.contains(&channel) { self.run_tool(&mut t, tool, &args.to_string()).await } else { Err(anyhow::anyhow!("this channel is not enabled for kiki")) };
+        r.unwrap_or_else(|e| json!({"error": e.to_string()}))
     }
 }
 
@@ -1163,6 +1172,18 @@ mod schedule_tests {
         run(&mut a, &mut t2, "schedule", json!({"prompt": "x", "in_minutes": 10})).await;
         assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap()[2].next_at, NOW_MS + 600_000);
         assert!(err(&run(&mut a, &mut t2, "schedule", json!({"prompt": "x", "at": "2026-12-01 14:02"})).await).contains("past"));
+    }
+
+    #[tokio::test]
+    async fn slash_command_runs_a_tool_as_the_invoking_user() {
+        let mut a = agent(vec![]);
+        let v = a.slash_command(10, 7, "alice", "schedule", json!({"prompt": "x", "in_minutes": 5}), NOW_MS).await;
+        assert_eq!(v["confirmation_posted"], true, "{v}");
+        assert_eq!(a.store.lock().unwrap().list_schedules(10).unwrap()[0].created_by, "alice <@7>");
+        assert_eq!(sent(&a)[0].0, None, "no message to reply to");
+        let v = a.slash_command(10, 7, "alice", "list_schedules", json!({}), NOW_MS).await;
+        assert_eq!(v["schedules"].as_array().unwrap().len(), 1);
+        assert!(err(&a.slash_command(99, 7, "alice", "list_schedules", json!({}), NOW_MS).await).contains("not enabled"));
     }
 
     #[tokio::test]
