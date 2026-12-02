@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::{id, req_id, req_str, tool};
-use crate::agent::{fmt_local, parse_local, truncate, Agent, DiscordOut, Embed, Turn, SYSTEM_NOTICE_COLOR, SYSTEM_NOTICE_HEADER};
+use crate::agent::{fmt_local, parse_local, truncate, Agent, DiscordOut, Turn};
 use crate::llm::Llm;
 
 const MAX_SCHEDULES_PER_CHANNEL: usize = 20;
@@ -36,27 +36,6 @@ pub(super) fn schemas() -> Vec<Value> {
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
-    /// Code-written confirmation, replying to the turn's request message. Bypasses the
-    /// rate limiter (bounded by the schedule rails and max_steps) so the model's own sends
-    /// cannot starve it. Marks the turn as having posted; the outcome goes into `v`.
-    async fn notice(&mut self, t: &mut Turn, ch: u64, content: &str, v: &mut Value) {
-        let embed = Embed { title: Some(SYSTEM_NOTICE_HEADER.into()), description: Some(content.into()), color: Some(SYSTEM_NOTICE_COLOR) };
-        // stored with the header so `context` and reflection show it is not the agent speaking
-        let content = &format!("{SYSTEM_NOTICE_HEADER}\n{content}");
-        let reply_to = t.request.as_ref().map(|m| m.id);
-        match self.discord.send(ch, "", reply_to, Some(&embed)).await {
-            Ok(id) => {
-                t.responded = true;
-                t.sent = true;
-                if let Err(e) = self.db(|s| s.record_bot_message(id, ch, content, t.now_ms)) {
-                    tracing::error!(error = %e, "recording confirmation failed");
-                }
-                v["confirmation_posted"] = true.into();
-            }
-            Err(e) => v["confirmation_error"] = e.to_string().into(),
-        }
-    }
-
     pub(super) async fn schedule(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
         let prompt = req_str(args, "prompt")?.trim();
