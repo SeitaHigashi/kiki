@@ -51,7 +51,7 @@ pub(super) fn schemas(web: Option<&Web>) -> Vec<Value> {
 
 /// False for addresses a fetch must never reach: loopback, private, link-local,
 /// CGNAT (Tailscale lives in 100.64/10), unique-local, unspecified, multicast.
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(super) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
             let [o0, o1, ..] = a.octets();

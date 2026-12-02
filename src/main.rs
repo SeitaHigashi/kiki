@@ -18,7 +18,7 @@ use serenity::all::{
 };
 use tokio::sync::Notify;
 
-use agent::{Agent, DiscordOut, Embed, Sandbox, Web};
+use agent::{Agent, DiscordOut, Embed, Sandbox, SandboxConfig, Web};
 use llm::{Llm, OpenAiLlm};
 use store::{Msg, Store};
 use timing::Debouncers;
@@ -55,7 +55,8 @@ fn web_from_env() -> Result<Web> {
 }
 
 /// Off unless SANDBOX_ENABLE=1 (or a dry-run fixture brings its own `workspace`).
-/// Fails closed: if bwrap, the tool closure or a probe run is missing/failing, the tools stay hidden.
+/// Fails closed: if bwrap, systemd-run, the tool closure or a probe run is missing/failing,
+/// the tools stay hidden.
 async fn sandbox_from_env(workspace: Option<std::path::PathBuf>) -> Option<Sandbox> {
     if workspace.is_none() && env_or("SANDBOX_ENABLE", "0") != "1" {
         return None;
@@ -75,12 +76,21 @@ async fn sandbox_from_env(workspace: Option<std::path::PathBuf>) -> Option<Sandb
                 None => std::path::PathBuf::from(std::env::var("HOME").context("HOME is not set")?).join(".local/state/kiki/workspace"),
             },
         };
-        let s = Sandbox::new(bwrap.into(), tools.into(), std::path::Path::new(&closure), ws.clone())?;
-        let o = s.run(&["true"]).await?;
-        if o.code != Some(0) {
-            bail!("probe run failed: {}", o.stderr.trim());
+        // Comma-separated host names (`pypi.org`, `*.githubusercontent.com`); empty = no network.
+        let net_allow: Vec<String> = env_or("SANDBOX_NET_ALLOW", "").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+        if let Some(bad) = net_allow.iter().find(|h| h.trim_start_matches("*.").contains(['*', '/', ':', ' '])) {
+            bail!("SANDBOX_NET_ALLOW: bad host {bad}");
         }
-        tracing::info!(workspace = %ws.display(), "sandbox on (read-only workspace)");
+        let s = Sandbox::new(SandboxConfig {
+            bwrap: bwrap.into(),
+            tools: tools.into(),
+            closure_file: closure.into(),
+            workspace: ws.clone(),
+            systemd_run: env_or("KIKI_SYSTEMD_RUN", "/run/current-system/sw/bin/systemd-run").into(),
+            net_allow,
+        })?;
+        s.probe().await?;
+        tracing::info!(workspace = %ws.display(), net_allow = ?s.net_allow(), "sandbox on");
         anyhow::Ok(s)
     };
     make.await.map_err(|e| tracing::warn!(error = %format!("{e:#}"), "sandbox disabled")).ok()

@@ -34,9 +34,10 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
-   - `SANDBOX_ENABLE` (optional, default `0`): `1` gives the bot a read-only workspace
-     (`list_files`, `read_file`); see "Workspace" below. `SANDBOX_DIR` overrides its
-     folder (default `~/.local/state/kiki/workspace`).
+   - `SANDBOX_ENABLE` (optional, default `0`): `1` gives the bot a sandboxed workspace
+     (`list_files`, `read_file`, `write_file`, `run_command`); see "Workspace" below.
+     `SANDBOX_DIR` overrides its folder (default `~/.local/state/kiki/workspace`).
+     `SANDBOX_NET_ALLOW` (default empty = no network) lists HTTPS hosts `run_command` may reach.
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
 
 ## Run
@@ -55,22 +56,44 @@ NO_COLOR=1 RUST_LOG=info,serenity=warn ./target/release/kiki > "$D/bot.log" 2>&1
 - No systemd unit or NixOS module yet; see the backlog in `docs/PLAN.md`. A bot started
   from a shell stops when that shell or session ends.
 
-## Workspace (sandboxed files)
+## Workspace (sandboxed files and commands)
 
-With `SANDBOX_ENABLE=1` the bot can list and read files you put in the workspace folder
-(read-only for now). The bot process never opens those files itself: every call runs
-busybox inside a bubblewrap sandbox (`src/agent/tools/sandbox.rs`) that sees only the
-workspace (read-only) and busybox's own store closure. No network, an empty environment,
-no capabilities, separate pid/ipc/uts namespaces, 20 s timeout, 64 KiB output cap.
-bwrap and the tool closure are baked into the Nix package; in the dev shell they come
-from `KIKI_BWRAP`, `KIKI_SANDBOX_TOOLS`, `KIKI_SANDBOX_CLOSURE`. If anything is missing,
-or a probe run fails at startup, the log says `sandbox disabled` and the tools stay hidden.
+With `SANDBOX_ENABLE=1` the bot gets a private folder and a sandboxed shell: `list_files`,
+`read_file`, `write_file`, `run_command` (`src/agent/tools/sandbox.rs`). The bot process
+never opens workspace files itself; every call is a bubblewrap child:
 
-Escape checks against the real sandbox (host files, planted symlinks, `/etc`, `$HOME`,
-writes, loopback network, environment, timeout, output cap):
+- **Filesystem:** only the workspace (at `/work`; read-only for list/read) and the store
+  closure of the tool set (busybox, rg, jq, python3, curl, socat, cacert), read-only. The
+  sandbox root is a read-only tmpfs; `/tmp` is a private tmpfs. No `$HOME`, `/etc`, `/run`.
+- **Process:** empty environment, no capabilities, own user/pid/ipc/uts/net/cgroup
+  namespaces, `--die-with-parent`, `--new-session`.
+- **Limits per run:** its own systemd scope (`MemoryMax=512M`, no swap, `TasksMax=64`,
+  `CPUQuota=100%`), 20 s wall clock, 64 MiB per file (`ulimit -f`), 64 KiB of output kept.
+  Once the workspace passes 200 MiB, `write_file` refuses and `run_command` can only shrink
+  files (`ulimit -f 0`, so `rm` still works).
+- **Network:** none by default. With `SANDBOX_NET_ALLOW`, `run_command` (only) gets an HTTP
+  CONNECT proxy (`src/agent/tools/egress.rs`) via a unix socket and a loopback forwarder
+  (`HTTPS_PROXY=http://127.0.0.1:3128`). It allows port 443 to listed host names
+  (`pypi.org` exact, `*.example.com` subdomains), refuses IP literals, and refuses hosts that
+  resolve to any non-public address (loopback, LAN, tailnet), connecting to the address it
+  checked. Every decision is logged (`sandbox egress allowed|denied`).
+
+bwrap and the tool closure are baked into the Nix package; in the dev shell they come from
+`KIKI_BWRAP`, `KIKI_SANDBOX_TOOLS`, `KIKI_SANDBOX_CLOSURE`. systemd-run defaults to
+`/run/current-system/sw/bin/systemd-run` (`KIKI_SYSTEMD_RUN` overrides). If anything is
+missing, or the startup probe fails, the log says `sandbox disabled` and the tools stay hidden.
+
+The 200 MiB check runs before each call, so one call can still write more (up to 64 MiB per
+file for 20 s). For a hard cap, put the workspace on its own ZFS dataset with a quota
+(needs root), e.g. `zfs create -o quota=1G -o mountpoint=legacy dpool/home/kiki-workspace`
+plus a NixOS `fileSystems` entry mounting it at `~/.local/state/kiki/workspace`.
+
+Checks against the real sandbox (host files, symlinks, writes outside `/work`, network,
+environment, capabilities, timeout, output cap, memory/task/file-size limits, egress
+allowlist; the egress test needs internet):
 
 ```sh
-nix develop -c cargo test sandbox -- --ignored
+nix develop -c cargo test sandbox -- --ignored --test-threads=1
 ```
 
 ## Schedules (reminders and recurring posts)

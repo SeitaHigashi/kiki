@@ -1,13 +1,14 @@
 //! Tool schemas and dispatch; one file per tool group holds its schemas and handlers.
 
 mod control;
+mod egress;
 mod read;
 mod sandbox;
 mod schedule;
 mod web;
 mod write;
 
-pub use sandbox::{Sandbox, PROMPT as SANDBOX_PROMPT};
+pub use sandbox::{Sandbox, SandboxConfig, PROMPT as SANDBOX_PROMPT};
 pub use web::Web;
 
 use anyhow::{anyhow, bail, Result};
@@ -79,6 +80,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "web_fetch" => self.web_fetch(t, &args).await,
             "list_files" => self.list_files(t, &args).await,
             "read_file" => self.read_file(t, &args).await,
+            "write_file" => self.write_file(t, &args).await,
+            "run_command" => self.run_command(t, &args).await,
             "send_message" => self.send_message(t, &args).await,
             "add_reaction" => self.add_reaction(t, &args).await,
             "ignore" => self.ignore(t, &args).await,

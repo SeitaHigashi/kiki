@@ -20,7 +20,7 @@ use crate::timing::RateLimiter;
 
 mod tools;
 use tools::{tool_schemas, SANDBOX_PROMPT};
-pub use tools::{Sandbox, Web};
+pub use tools::{Sandbox, SandboxConfig, Web};
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
@@ -175,7 +175,7 @@ pub struct Agent<L, D> {
     pub tz_offset_h: i32,
     /// web_search / web_fetch; None hides both tools.
     pub web: Option<Web>,
-    /// list_files / read_file in a bubblewrap sandbox; None hides them (default).
+    /// Workspace tools in a bubblewrap sandbox; None hides them (default).
     pub sandbox: Option<Sandbox>,
     limiter: RateLimiter,
 }

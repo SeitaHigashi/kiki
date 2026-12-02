@@ -1,0 +1,8 @@
+{
+  "channel_id": 100,
+  "workspace": {},
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> todo.md に「- 牛乳を買う」「- 本を返す」の2行を保存しておいて"}
+  ]
+}

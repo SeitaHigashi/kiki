@@ -1,0 +1,10 @@
+{
+  "channel_id": 100,
+  "workspace": {
+    "sales.csv": "date,item,amount\n2026-11-01,coffee,480\n2026-11-02,bagel,320\n2026-11-03,coffee,480\n2026-11-05,sandwich,750\n2026-11-08,coffee,480\n2026-11-09,juice,390\n2026-11-12,bagel,320\n"
+  },
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> sales.csv の amount の合計と、item ごとの合計を出して"}
+  ]
+}
