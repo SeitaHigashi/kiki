@@ -23,6 +23,8 @@ This section summarises the system as it runs today. The sections after it are t
   - stale guard: refuses one send when new messages arrived after `read_chat`
   - mention guard: refuses one attempt to end a turn without a reply or reaction after a mention
   - schedule guard: refuses one attempt to end a scheduled turn without `send_message` (shares the once-only refusal with the mention guard)
+  - research guard: refuses one attempt to end a turn without `send_message` after a web or workspace tool was called (same once-only refusal)
+  - web_search: after an HTTP 429, further searches in the same turn fail without a request
   - schedules: current channel only, at most 20 per channel, prompt at most 1000 chars, no past times
   - bot-authored messages are ignored
 - **Identity:** the system prompt says `You are {name}`. `{name}` is the bot's member display name (server nickname → global name → username) in the channel's guild, kv `bot_name:<channel>`, else kv `bot_name` (global name), else "the bot". The gateway handler fills them on `ready` (REST `get_member`) and on `guild_member_update` for the bot itself.
@@ -234,6 +236,15 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
   - memory-forget → `search_memory`, `delete_memory(1)`, reply.
   - The 20 existing fixtures made the same decisions as before; sandbox-write still writes the file, not a memory.
   - mention-unanswerable timed out once at 300 s. Its first LLM call alone took 4.5 min (llama-swap wait). The rerun finished in 21.6 s with the same decision (`.rerun.out`).
+
+## Revision 2026-12-02: shorter system prompt from live-log review
+- Source: `journalctl --user -u kiki.service` (2026-12-01 21:53 to 2026-12-02 22:30, ~45 ticks) and kv `notes`.
+- Live problems seen: research (6 web_search, 3 of them HTTP 429) ended with `done` and no post; the same 429 query retried 5 times; a correction of the bot's last answer ("物理ガチャの話やで！") was ignored; quiz scoring invented answers for people who had not answered; "こんにちは！" got a help-desk reply; reflection notes pinned stale facts ("書き込みはまだできません", name "Ebisu" while the nickname is 恵比寿) and per-person rules.
+- Fixes in code, not prompt: research guard (ending after a web/workspace tool without `send_message` is refused once, sharing the once-only refusal); after a 429, later `web_search` calls in the turn fail without a request and tell the model to answer with what it has; `send_message` description says it posts to this channel only.
+- `prompts/system.md` cut from 1302 to 787 tokens (measured with llama-swap `/upstream/chat/tokenize`). Removed text that tool descriptions already carry (read_chat context/reactions, schedule details, memory details, stale). Added: abilities = this turn's tools, redo on correction, greetings get a reaction, attribute answers only from blocks/context. "Never store secrets" moved to the `save_memory` description.
+- Reflection prompt: at most 5 style bullets; no facts about tools, abilities, name or model; no per-person rules. Notes heading says the tools and rules win over notes.
+- Dry runs (`~/share/out/kiki/20261202-224041-prompt-v2/`, one run each, effort from `.env`): all 23 earlier fixtures kept their decision (reply/react/ignore/schedule). New fixtures: correction → redid the answer for physical gacha; greeting → 👋; research-post → 2 searches then a post; xchan-post-request → said it cannot post to another channel. Differences: memory-save now adds a short reply restating the fact (earlier: no reply); xchan-reference answered from the background section without `read_channel`; mention-unanswerable still has a Chinese-character slip (方法是).
+- Not done: the live kv `notes` still holds the stale lines until the next reflection rewrites them.
 
 ## Backlog (not started)
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.

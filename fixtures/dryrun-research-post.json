@@ -1,0 +1,13 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "カップル向けにAIが会話を読んで記念日を教えてくれるチャットアプリってどう？"},
+    {"id": 2, "author_id": 7, "author": "alice", "at_s": 120,
+     "content": "まずは似たアプリがあるかリサーチして？"}
+  ],
+  "bot_messages": [
+    {"id": 500, "at_s": 60,
+     "content": "面白いアイデアですね！調べてみましょうか？"}
+  ]
+}

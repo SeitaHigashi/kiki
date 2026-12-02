@@ -73,6 +73,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             bail!("invalid arguments: expected a JSON object");
         }
 
+        if matches!(name, "web_search" | "web_fetch" | "list_files" | "read_file" | "write_file" | "run_command") {
+            t.researched = true;
+        }
         match name {
             "read_chat" => self.read_chat(t, &args).await,
             "read_channel" => self.read_channel(t, &args).await,

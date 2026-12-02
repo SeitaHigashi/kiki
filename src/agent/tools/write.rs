@@ -14,7 +14,7 @@ pub(super) fn schemas() -> Vec<Value> {
     vec![
         tool(
             "send_message",
-            "Post a message (markdown, ``` code blocks). Optionally reply to a message and attach an embed.",
+            "Post a message (markdown, ``` code blocks) in this turn's channel only; you cannot post to other channels. Optionally reply to a message and attach an embed.",
             json!({
                 "channel_id": id("channel id"),
                 "content": {"type": "string"},

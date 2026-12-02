@@ -39,7 +39,7 @@ pub(super) fn schemas() -> Vec<Value> {
             "save_memory",
             "Remember a durable fact (a person's name or role, a preference, a decision, a deadline) so that later turns \
              can find it with search_memory. Without an expiry it is kept until deleted; give `expires_in_days` or \
-             `expires_at` for short-lived facts. A confirmation with the id is posted automatically: do not repeat it.",
+             `expires_at` for short-lived facts. Never store secrets, tokens or passwords, or small talk. A confirmation with the id is posted automatically: do not repeat it.",
             save,
             &["content"],
         ),

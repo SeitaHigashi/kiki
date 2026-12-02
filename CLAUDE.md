@@ -40,5 +40,6 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
   and write outputs to `~/share/out/kiki/<YYYYMMDD-HHMMSS>/<case>.out`.
 
 ## Docs
+- `prompts/system.md` is 787 tokens (measured 2026-12-02); keep it short: prefer code guards and tool descriptions over new prompt rules.
 - `README.md`: setup and operation. `docs/PLAN.md`: current spec summary at the top,
   revision history, backlog at the end. Append a revision note when behaviour changes.
