@@ -253,6 +253,9 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
 - Not exposed: read_*, send_message, add_reaction, ignore, done, update_notes, write_file, run_command.
 - `/wake` is named for what `sleep` does (sets the next wake time); there is no "be quiet" command.
 
+## Revision 2026-12-03: read_chat context limited by age
+- `context` is now the newest 10 handled messages **and** at most 3 h old (`CONTEXT_MAX_AGE_MS` in `tools/read.rs`), so a stale topic is not read as the current one. Older talk stays reachable via `read_history`. Unread messages are not age-limited.
+
 ## Backlog (not started)
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.

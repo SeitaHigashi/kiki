@@ -9,6 +9,8 @@ use crate::llm::Llm;
 use crate::store::{group_bursts, Msg, Store};
 
 const CONTEXT_MESSAGES: usize = 10;
+/// `context` also stops at this age, so a stale topic is not taken for the current one.
+const CONTEXT_MAX_AGE_MS: i64 = 3 * 3_600_000;
 
 fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
     let mut v = json!({"id": m.id.to_string(), "content": m.content});
@@ -42,7 +44,7 @@ pub(super) fn schemas() -> Vec<Value> {
         tool(
             "read_chat",
             "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
-             `context` (if present) is the earlier conversation, already handled, including your own messages (author \"you (bot)\"): \
+             `context` (if present) is the earlier conversation of the last 3 hours, already handled, including your own messages (author \"you (bot)\"): \
              use it to understand follow-ups, do not respond to it again. \
              `reactions_to_you` (if present) are new reactions on your own messages: feedback. \
              ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: reconsider and correct if wrong. \
@@ -74,7 +76,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
         let (context, blocks, reactions) = self.db(|s| {
             let mut context = Vec::new();
-            for m in s.context(cur, CONTEXT_MESSAGES)? {
+            for m in s.context(cur, CONTEXT_MESSAGES, t.now_ms - CONTEXT_MAX_AGE_MS)? {
                 let mut v = msg_json(&m, &s.reactions(m.id)?);
                 v["author"] = m.author.into();
                 context.push(v);
