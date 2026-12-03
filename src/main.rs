@@ -755,7 +755,7 @@ mod fixture_tests {
         seed_fixture(&fx, &store, &Default::default(), Instant::now(), 0).unwrap();
         let store = store.into_inner().unwrap();
         assert_eq!(store.unread_count(Some(100)).unwrap(), 1);
-        let ctx: Vec<(u64, i64)> = store.context(100, 10).unwrap().iter().map(|m| (m.id, m.created_at)).collect();
+        let ctx: Vec<(u64, i64)> = store.context(100, 10, 0).unwrap().iter().map(|m| (m.id, m.created_at)).collect();
         assert_eq!(ctx, [(1, 0), (500, 10_000)]);
     }
 

@@ -254,17 +254,17 @@ impl Store {
 
     /// Newest `limit` already-handled messages of a channel (read user messages plus the
     /// bot's own from `bot_messages`), oldest first. Bot messages get author_id 0 and
-    /// `BOT_AUTHOR`. Both `created_at` columns are unix ms.
-    pub fn context(&self, channel: u64, limit: usize) -> rusqlite::Result<Vec<Msg>> {
+    /// `BOT_AUTHOR`. Only messages at or after `since_ms`. Both `created_at` columns are unix ms.
+    pub fn context(&self, channel: u64, limit: usize, since_ms: i64) -> rusqlite::Result<Vec<Msg>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT * FROM (
-               SELECT {MSG_COLS} FROM messages WHERE channel_id = ?1 AND read = 1
+               SELECT {MSG_COLS} FROM messages WHERE channel_id = ?1 AND read = 1 AND created_at >= ?4
                UNION ALL
-               SELECT id, channel_id, 0, ?3, content, NULL, created_at, 0 FROM bot_messages WHERE channel_id = ?1
+               SELECT id, channel_id, 0, ?3, content, NULL, created_at, 0 FROM bot_messages WHERE channel_id = ?1 AND created_at >= ?4
                ORDER BY created_at DESC, id DESC LIMIT ?2)
              ORDER BY created_at, id"
         ))?;
-        let rows = st.query_map(params![channel as i64, limit as i64, BOT_AUTHOR], msg_from_row)?;
+        let rows = st.query_map(params![channel as i64, limit as i64, BOT_AUTHOR, since_ms], msg_from_row)?;
         rows.collect()
     }
 
@@ -631,13 +631,16 @@ mod tests {
         s.insert_message(&msg(3, 7, 4, "unread follow-up")).unwrap();
         s.mark_read(&[1, 2]).unwrap();
 
-        let ctx = s.context(10, 10).unwrap();
+        let ctx = s.context(10, 10, 0).unwrap();
         let got: Vec<(&str, &str)> = ctx.iter().map(|m| (m.author.as_str(), m.content.as_str())).collect();
         assert_eq!(got, [("user7", "q1"), (BOT_AUTHOR, "a1"), ("user7", "q2"), (BOT_AUTHOR, "a2")]);
         assert_eq!(ctx[1].author_id, 0);
 
         // newest N, still oldest first
-        let ids: Vec<u64> = s.context(10, 2).unwrap().iter().map(|m| m.id).collect();
+        let ids: Vec<u64> = s.context(10, 2, 0).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [2, 501]);
+        // and only from since_ms on (msg 2 is at 2_000 ms, a1 at 1_000)
+        let ids: Vec<u64> = s.context(10, 10, 2_000).unwrap().iter().map(|m| m.id).collect();
         assert_eq!(ids, [2, 501]);
         assert_eq!(s.unread_count(Some(10)).unwrap(), 1, "context does not mark read");
     }
