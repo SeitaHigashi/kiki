@@ -108,17 +108,17 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(v)
     }
 
-    pub(super) async fn read_channel(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
+    pub(super) async fn read_channel(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let ch = req_id(args, "channel_id")?;
-        self.check_channel(ch)?;
+        self.check_readable(t, ch)?;
         let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
         let blocks = self.db(|s| blocks_json(s, s.recent(ch, limit)?))?;
         Ok(json!({"blocks": blocks}))
     }
 
-    pub(super) async fn read_history(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
+    pub(super) async fn read_history(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let ch = req_id(args, "channel_id")?;
-        self.check_channel(ch)?;
+        self.check_readable(t, ch)?;
         let before = opt_id(args, "before_id")?;
         let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u8;
         let msgs = self.discord.history(ch, before, limit).await?;
