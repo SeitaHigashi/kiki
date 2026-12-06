@@ -93,11 +93,6 @@ fn clean_content(args: &Value) -> Result<String> {
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
-    /// Guild of `ch`, written to kv `guild:<ch>` by the gateway handler (None in DMs).
-    fn guild_of(&self, ch: u64) -> Result<Option<u64>> {
-        Ok(self.db(|s| s.get_kv(&format!("guild:{ch}")))?.and_then(|g| g.parse().ok()))
-    }
-
     fn expiry_label(&self, e: Option<i64>) -> String {
         e.map_or("期限なし".into(), |e| format!("期限 {}", fmt_local(e, self.tz_offset_h)))
     }

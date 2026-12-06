@@ -3,10 +3,10 @@
 ## Current spec (as of 2026-12-01)
 This section summarises the system as it runs today. The sections after it are the original plan plus dated revisions; where they disagree, this section and the latest revision win.
 
-- **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels; Ralph-style, no carried context); `max_steps` = 15. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
+- **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels of the same server; Ralph-style, no carried context); `max_steps` = 15. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
 - **Tools:**
   - `read_chat`: unread messages of this channel, burst-grouped. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
-  - `read_channel`: read-only view of another channel.
+  - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
   - `send_message`: 2000-char split with code fences kept balanced; optional embed.
   - `add_reaction`, `ignore`, `sleep`, `done`.
@@ -261,6 +261,13 @@ kiki runs as the main user, with full `$HOME` and the Discord token in reach, an
 (`<#channel> \`tool\` args` + truncated JSON result, < 2000 chars) to the log channel whose guild
 (kv `guild:<ch>`, resolved in `ready`) matches the tick channel's. Not recorded as bot messages,
 so reflection and `context` never see them; DMs, reflection and slash commands are not logged.
+
+## Revision 2026-12-06: no cross-server context
+Background in the tick prompt and `read_channel` / `read_history` are limited to allowed
+channels of the current channel's server (`Agent::same_server`, kv `guild:<ch>`). A DM, or a
+channel whose guild is not resolved yet, shares with nothing but itself (fail closed). Before
+this, every allowed channel's last 5 messages (other servers and DMs included) reached every
+tick. Dry-run fixtures: `guild_id` now applies to all fixture channels; the xchan fixtures set it.
 
 ## Backlog (not started)
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.

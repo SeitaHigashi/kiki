@@ -1,5 +1,6 @@
 {
   "channel_id": 100,
+  "guild_id": 1,
   "target_channel": 100,
   "messages": [
     {"id": 11, "channel_id": 200, "author_id": 8, "author": "bob", "at_s": 0,

@@ -518,7 +518,8 @@ struct Fixture {
     bot_name: Option<String>,
     /// files (name -> content) for a fresh sandbox workspace; turns the sandbox on for this run
     workspace: Option<std::collections::BTreeMap<String, String>>,
-    /// server of the target channel (seeded as kv `guild:<channel>`), enables server-scope memories
+    /// server of all fixture channels (seeded as kv `guild:<channel>`); enables server-scope
+    /// memories and other channels as background (without it, other channels are hidden)
     guild_id: Option<u64>,
     /// pre-seeded memories
     #[serde(default)]
@@ -635,11 +636,14 @@ fn seed_fixture(
     Ok((target, allowed))
 }
 
-/// Seeds the fixture's guild and memories (needs the clock and offset, unlike `seed_fixture`).
-fn seed_memories(fx: &Fixture, store: &Store, target: u64, tz: i32, now_ms: i64) -> Result<()> {
+/// Seeds the fixture's guild (for all its channels: one server) and memories (needs the
+/// clock and offset, unlike `seed_fixture`).
+fn seed_memories(fx: &Fixture, store: &Store, target: u64, channels: &[u64], tz: i32, now_ms: i64) -> Result<()> {
     let guild = fx.guild_id;
     if let Some(g) = guild {
-        store.set_kv(&format!("guild:{target}"), &g.to_string())?;
+        for ch in channels {
+            store.set_kv(&format!("guild:{ch}"), &g.to_string())?;
+        }
     }
     for m in &fx.memories {
         let exp = match &m.expires_at {
@@ -665,7 +669,7 @@ async fn dry_run(path: &str) -> Result<()> {
         None => unix_ms(),
     };
     let (target, allowed) = seed_fixture(&fx, &store, &Default::default(), Instant::now(), now_ms - 120_000)?;
-    seed_memories(&fx, &store.lock().unwrap(), target, tz, now_ms)?;
+    seed_memories(&fx, &store.lock().unwrap(), target, &allowed, tz, now_ms)?;
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
     agent.tz_offset_h = tz;
     agent.web = Some(web_from_env()?);
@@ -738,7 +742,7 @@ mod fixture_tests {
         for case in ["save", "recall", "forget"] {
             let fx: Fixture = serde_json::from_str(&std::fs::read_to_string(format!("fixtures/dryrun-memory-{case}.json")).unwrap()).unwrap();
             let store = Store::open(":memory:").unwrap();
-            seed_memories(&fx, &store, 100, 9, 0).unwrap();
+            seed_memories(&fx, &store, 100, &[100], 9, 0).unwrap();
             let guild = store.get_kv("guild:100").unwrap();
             let n = store.memory_count(100, guild.as_deref().and_then(|g| g.parse().ok()), 0).unwrap();
             assert_eq!(n, fx.memories.len(), "{case}");

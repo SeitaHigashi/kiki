@@ -212,7 +212,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             p.push('\n');
         }
         let mut bg = String::new();
-        for &ch in self.allowed.iter().filter(|&&c| c != channel) {
+        // other servers and DMs never leak into this channel's prompt
+        for &ch in self.allowed.iter().filter(|&&c| c != channel && self.same_server(channel, c)) {
             let msgs = self.db(|s| s.recent(ch, BACKGROUND_MESSAGES))?;
             if msgs.is_empty() {
                 continue;
@@ -383,6 +384,16 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         Ok(())
     }
 
+    /// Reading tools may target allowed channels of the current channel's server only.
+    fn check_readable(&self, t: &Turn, ch: u64) -> Result<()> {
+        self.check_channel(ch)?;
+        match t.channel {
+            Some(cur) if self.same_server(cur, ch) => Ok(()),
+            Some(_) => bail!("channel {ch} is in another server (or a DM); you can only read channels of this server"),
+            None => bail!("no current channel in this turn"),
+        }
+    }
+
     /// Writing tools may only target the channel the tick is about.
     fn check_writable(t: &Turn, ch: u64) -> Result<u64> {
         match t.channel {
@@ -414,11 +425,20 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         result
     }
 
-    /// Log channel in the same server as `ch` (guilds from kv `guild:<ch>`); None in DMs.
+    /// Guild of `ch`, written to kv `guild:<ch>` by the gateway handler (None in DMs).
+    fn guild_of(&self, ch: u64) -> Result<Option<u64>> {
+        Ok(self.db(|s| s.get_kv(&format!("guild:{ch}")))?.and_then(|g| g.parse().ok()))
+    }
+
+    /// `a` and `b` are in the same server. A DM (or a channel whose guild is not known yet)
+    /// shares with nothing but itself.
+    fn same_server(&self, a: u64, b: u64) -> bool {
+        a == b || matches!((self.guild_of(a), self.guild_of(b)), (Ok(Some(x)), Ok(Some(y))) if x == y)
+    }
+
+    /// Log channel in the same server as `ch`; None in DMs.
     fn log_channel_for(&self, ch: u64) -> Option<u64> {
-        let guild = |c: u64| self.db(|s| s.get_kv(&format!("guild:{c}"))).ok().flatten().filter(|g| !g.is_empty());
-        let g = guild(ch)?;
-        self.log_channels.iter().copied().find(|&l| guild(l).as_ref() == Some(&g))
+        self.log_channels.iter().copied().find(|&l| l != ch && self.same_server(ch, l))
     }
 
     /// Runs one tool for a user's slash command, outside any tick. The invoking user stands
@@ -616,6 +636,8 @@ mod dispatch_tests {
             s.mark_read(&[1]).unwrap();
             s.insert_message(&other(2, 10, "deploy moved")).unwrap();
             s.insert_message(&Msg { author_id: 9, author: "user9".into(), ..other(3, 20, "ok") }).unwrap();
+            s.set_kv("guild:10", "1").unwrap();
+            s.set_kv("guild:20", "1").unwrap();
         }
         let mut t = turn(Mode::Tick);
         let v = run(&mut a, &mut t, "read_channel", r#"{"channel_id":"20","limit":2}"#).await;
@@ -628,6 +650,15 @@ mod dispatch_tests {
 
         let v = run(&mut a, &mut t, "read_channel", r#"{"channel_id":"99"}"#).await;
         assert!(err(&v).contains("not allowed"));
+
+        // another server, or a DM (no guild): refused for both read tools
+        for g in ["2", ""] {
+            a.store.lock().unwrap().set_kv("guild:20", g).unwrap();
+            for tool in ["read_channel", "read_history"] {
+                let v = run(&mut a, &mut t, tool, r#"{"channel_id":"20"}"#).await;
+                assert!(err(&v).contains("another server"), "{tool} {g:?}: {v}");
+            }
+        }
         let mut r = turn(Mode::Reflection);
         assert!(err(&run(&mut a, &mut r, "read_channel", r#"{"channel_id":"20"}"#).await).contains("unknown tool"));
     }
@@ -931,7 +962,7 @@ mod loop_tests {
     #[tokio::test]
     async fn tick_system_prompt_has_other_channels_as_background() {
         let mut a = agent(vec![]);
-        a.allowed = vec![10, 20, 30];
+        a.allowed = vec![10, 20, 30, 40, 50];
         {
             let s = a.store.lock().unwrap();
             s.insert_message(&msg(1, 7, 0, "current-channel text")).unwrap();
@@ -939,6 +970,12 @@ mod loop_tests {
                 s.insert_message(&Msg { channel_id: 20, ..msg(10 + i, 8, i as i64, &format!("bg{i}")) }).unwrap();
             }
             s.insert_message(&Msg { channel_id: 20, ..msg(20, 9, 9, &"あ".repeat(300)) }).unwrap();
+            // 40: another server, 50: a DM (no guild); neither may show up here
+            s.insert_message(&Msg { channel_id: 40, ..msg(40, 8, 1, "other-server text") }).unwrap();
+            s.insert_message(&Msg { channel_id: 50, ..msg(50, 8, 1, "dm text") }).unwrap();
+            for (ch, g) in [(10, "1"), (20, "1"), (30, "1"), (40, "2")] {
+                s.set_kv(&format!("guild:{ch}"), g).unwrap();
+            }
         }
         a.tick(10, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
@@ -951,6 +988,7 @@ mod loop_tests {
         assert!(bg.contains(&format!("user9: {}…", "あ".repeat(200))), "{bg}");
         assert!(!bg.contains(&"あ".repeat(201)), "{bg}");
         assert!(!system.contains("current-channel text"));
+        assert!(!system.contains("other-server text") && !system.contains("dm text"), "{bg}");
     }
 
     #[tokio::test]
