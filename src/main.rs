@@ -521,6 +521,8 @@ struct Fixture {
     now: Option<String>,
     /// the bot's Discord display name (seeded as kv `bot_name`)
     bot_name: Option<String>,
+    /// learned reflection notes (seeded as kv `notes`)
+    notes: Option<String>,
     /// files (name -> content) for a fresh sandbox workspace; turns the sandbox on for this run
     workspace: Option<std::collections::BTreeMap<String, String>>,
     /// server of all fixture channels (seeded as kv `guild:<channel>`); enables server-scope
@@ -613,6 +615,9 @@ fn seed_fixture(
     let target = fx.target_channel.unwrap_or(fx.channel_id);
     if let Some(name) = &fx.bot_name {
         store.set_kv("bot_name", name)?;
+    }
+    if let Some(notes) = &fx.notes {
+        store.set_kv("notes", notes)?;
     }
     let mut allowed = vec![target];
     for m in &fx.messages {
