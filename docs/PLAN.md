@@ -269,6 +269,10 @@ channel whose guild is not resolved yet, shares with nothing but itself (fail cl
 this, every allowed channel's last 5 messages (other servers and DMs included) reached every
 tick. Dry-run fixtures: `guild_id` now applies to all fixture channels; the xchan fixtures set it.
 
+## Revision 2026-12-06: initial context in the log channel
+`run_loop` posts each tick's system prompt and first user message to the server's log channel
+as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the first LLM call.
+
 ## Backlog (not started)
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.

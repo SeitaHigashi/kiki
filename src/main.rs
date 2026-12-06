@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serenity::all::{
-    ChannelId, Client, Context, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
+    ChannelId, Client, Context, CreateAttachment, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
     Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
     TypingStartEvent, UserId, ActivityData, ShardMessenger,
     CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction,
@@ -332,6 +332,11 @@ impl DiscordOut for SerenityOut {
         msgs.reverse(); // Discord returns newest first
         Ok(msgs)
     }
+
+    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
+        let b = CreateMessage::new().content(content).add_file(CreateAttachment::bytes(data.as_bytes(), filename));
+        Ok(ChannelId::new(channel).send_message(&self.http, b).await?.id.get())
+    }
 }
 
 /// Custom status shown in Discord; false until `ready` has handed over the shard.
@@ -589,6 +594,10 @@ impl DiscordOut for LogOut {
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
         tracing::info!(channel, ?before, limit, "[dry-run] read_history (empty)");
         Ok(vec![])
+    }
+    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
+        tracing::info!(channel, content, filename, bytes = data.len(), "[dry-run] send_file");
+        Ok(9_000 + self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 }
 
