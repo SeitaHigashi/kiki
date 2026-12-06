@@ -52,6 +52,9 @@ pub fn commands(web_search: bool, sandbox: bool) -> Vec<CreateCommand> {
         CreateCommand::new("wake").description("make kiki look at this channel again after N minutes")
             .add_option(opt(T::Integer, "minutes", "minutes from now", true).min_int_value(1).max_int_value(1440))
             .default_member_permissions(Permissions::MANAGE_GUILD),
+        // notes are global (learned from every server), so admins only
+        CreateCommand::new("notes").description("kiki's learned style notes (shared across servers)")
+            .default_member_permissions(Permissions::MANAGE_GUILD),
     ];
     let mut web = CreateCommand::new("web").description("web lookups")
         .add_option(sub("fetch", "fetch a public page").add_sub_option(opt(T::String, "url", "http(s) url", true)));
@@ -98,6 +101,7 @@ pub fn to_tool(command: &str, options: &[ResolvedOption]) -> Option<(&'static st
         ("web", "fetch") => "web_fetch",
         ("files", "list") => "list_files",
         ("files", "read") => "read_file",
+        ("notes", _) => "show_notes",
         ("wake", _) => {
             let secs = args.remove("minutes")?.as_i64()? * 60;
             return Some(("sleep", json!({"seconds": secs})));
@@ -137,8 +141,9 @@ mod tests {
 
     #[test]
     fn registered_commands_cover_their_tools() {
-        assert_eq!(commands(false, false).len(), 4);
-        assert_eq!(commands(true, true).len(), 5);
+        assert_eq!(commands(false, false).len(), 5);
+        assert_eq!(commands(true, true).len(), 6);
+        assert_eq!(to_tool("notes", &[]).unwrap().0, "show_notes");
         assert!(to_tool("nope", &[]).is_none());
     }
 }

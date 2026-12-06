@@ -277,6 +277,9 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - `tick` and `scheduled_tick` run `read_chat` themselves before the loop (`Agent::initial_chat`) and put its JSON (`blocks`, `context`, `reactions_to_you`) in the turn message. Same side effects as the tool: marks read, sets `Turn.mentioned` / `Turn.request`. It is not recorded in `Outcome.calls`.
 - The prompt no longer says "call `read_chat` first". The tool stays: the model calls it only when a tool result shows `new_unread` (the `send_message` stale guard still points there). Saves one LLM round trip per tick.
 
+## Revision 2026-12-06: /notes
+- `/notes` (Manage Server) shows the learned reflection notes (`kv.notes`). Handled in `Agent::slash_command` as `show_notes`, not an LLM tool: the model already sees the notes in its system prompt. Admin-only because the notes are global, learned from every server.
+
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).

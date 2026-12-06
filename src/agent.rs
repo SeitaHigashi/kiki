@@ -459,7 +459,14 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let mut t = Turn::new(Mode::Tick, Some(channel), Instant::now(), now_ms);
         t.request = Some(Msg { id: 0, channel_id: channel, author_id: user_id, author: user.into(), content: String::new(),
                                reply_to: None, created_at: now_ms, mentions_me: false });
-        let r = if self.allowed.contains(&channel) { self.run_tool(&mut t, tool, &args.to_string()).await } else { Err(anyhow::anyhow!("this channel is not enabled for kiki")) };
+        let r = if !self.allowed.contains(&channel) {
+            Err(anyhow::anyhow!("this channel is not enabled for kiki"))
+        } else if tool == "show_notes" {
+            // not an LLM tool: the notes are already in its system prompt
+            self.db(|s| s.get_kv("notes")).map(|n| json!({"text": n.unwrap_or_else(|| "(no notes yet)".into())}))
+        } else {
+            self.run_tool(&mut t, tool, &args.to_string()).await
+        };
         r.unwrap_or_else(|e| json!({"error": e.to_string()}))
     }
 }
@@ -1336,6 +1343,9 @@ mod schedule_tests {
         let v = a.slash_command(10, 7, "alice", "list_schedules", json!({}), NOW_MS).await;
         assert_eq!(v["schedules"].as_array().unwrap().len(), 1);
         assert!(err(&a.slash_command(99, 7, "alice", "list_schedules", json!({}), NOW_MS).await).contains("not enabled"));
+        assert_eq!(a.slash_command(10, 7, "alice", "show_notes", json!({}), NOW_MS).await["text"], "(no notes yet)");
+        a.store.lock().unwrap().set_kv("notes", "be brief").unwrap();
+        assert_eq!(a.slash_command(10, 7, "alice", "show_notes", json!({}), NOW_MS).await["text"], "be brief");
     }
 
     #[tokio::test]

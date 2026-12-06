@@ -114,6 +114,7 @@ ephemeral; the usual ⏰/📝/✏️/🗑️ notices still post to the channel.
 | `/web fetch` \| `search` | `web_fetch`, `web_search` (search only with `BRAVE_API_KEY`) |
 | `/wake minutes` (Manage Server) | `sleep`: makes kiki look at the channel again after N minutes |
 | `/files list` \| `read` (Manage Server, sandbox on) | `list_files`, `read_file` |
+| `/notes` (Manage Server) | none: shows the learned reflection notes (global, from every server) |
 
 Commands queue behind a running tick, so a reply can take a few seconds.
 
