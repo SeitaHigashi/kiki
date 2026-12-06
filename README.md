@@ -26,6 +26,10 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - `DISCORD_TOKEN`
    - `ALLOWED_CHANNELS`: channel ids, comma-separated. The bot reads and posts only in these.
      To copy an id, enable Developer Mode and right-click the channel.
+   - `LOG_CHANNELS` (optional): channel ids, comma-separated, at most one per server and not in
+     `ALLOWED_CHANNELS`. Every tool call of a tick (name, arguments, truncated result) is posted
+     to the log channel in the same server as the tick's channel; DMs are not logged. Anyone who
+     can view a log channel sees search queries, fetched pages and memories, so restrict it.
    - `LLM_BASE_URL`, `LLM_MODEL`: e.g. `chat`, the llama-swap alias.
    - `LLM_REASONING_EFFORT`: `none` (default) | `low` | `medium` | `xhigh`.
    - `LLM_TOOL_CHOICE`: `required` (default; every step must call a tool) | `auto`.

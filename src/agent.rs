@@ -186,12 +186,15 @@ pub struct Agent<L, D> {
     pub web: Option<Web>,
     /// Workspace tools in a bubblewrap sandbox; None hides them (default).
     pub sandbox: Option<Sandbox>,
+    /// Per-server log channels (LOG_CHANNELS); tick tool calls are posted to the one in the
+    /// same guild as the tick's channel.
+    pub log_channels: Vec<u64>,
     limiter: RateLimiter,
 }
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, limiter: RateLimiter::default() }
+        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -400,7 +403,22 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if unread > 0 {
             v["new_unread"] = unread.into();
         }
-        v.to_string()
+        let result = v.to_string();
+        if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
+            // not recorded as a bot message: reflection and `context` never see log posts
+            let text = format!("<#{ch}> `{name}` {}\n```json\n{}\n```", truncate(raw_args, 300), truncate(&result, 1500));
+            if let Err(e) = self.discord.send(log, &text, None, None).await {
+                tracing::warn!(error = %e, "posting tool log failed");
+            }
+        }
+        result
+    }
+
+    /// Log channel in the same server as `ch` (guilds from kv `guild:<ch>`); None in DMs.
+    fn log_channel_for(&self, ch: u64) -> Option<u64> {
+        let guild = |c: u64| self.db(|s| s.get_kv(&format!("guild:{c}"))).ok().flatten().filter(|g| !g.is_empty());
+        let g = guild(ch)?;
+        self.log_channels.iter().copied().find(|&l| guild(l).as_ref() == Some(&g))
     }
 
     /// Runs one tool for a user's slash command, outside any tick. The invoking user stands
@@ -528,6 +546,36 @@ mod dispatch_tests {
 
     fn other(id: u64, at_s: i64, content: &str) -> Msg {
         Msg { channel_id: 20, ..msg(id, 8, at_s, content) }
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_logged_to_the_same_servers_log_channel() {
+        let mut a = agent(vec![]);
+        a.log_channels = vec![800, 900];
+        {
+            let s = a.store.lock().unwrap();
+            for (ch, g) in [(10, "1"), (800, "2"), (900, "1")] {
+                s.set_kv(&format!("guild:{ch}"), g).unwrap();
+            }
+        }
+        let mut t = turn(Mode::Tick);
+        let long = "x".repeat(5000);
+        run(&mut a, &mut t, "list_schedules", &format!(r#"{{"pad":"{long}"}}"#)).await;
+        let s = sends(&a);
+        assert_eq!(s.len(), 1);
+        let Call::Send { channel, content, embed, .. } = &s[0] else { unreachable!() };
+        assert_eq!((*channel, embed), (900, &None));
+        assert!(content.starts_with("<#10> `list_schedules`"), "{content}");
+        assert!(content.chars().count() < 2000);
+        assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap().len(), 0, "log posts are not bot messages");
+
+        // no log channel in this server, or no server (DM): nothing is posted
+        a.store.lock().unwrap().set_kv("guild:900", "3").unwrap();
+        run(&mut a, &mut t, "list_schedules", "{}").await;
+        a.log_channels = vec![900];
+        a.store.lock().unwrap().set_kv("guild:10", "").unwrap();
+        run(&mut a, &mut t, "list_schedules", "{}").await;
+        assert_eq!(sends(&a).len(), 1);
     }
 
     #[tokio::test]
