@@ -1,0 +1,15 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "RustでVecの要素を並べ替えるメソッドは？"},
+    {"id": 2, "author_id": 7, "author": "alice", "at_s": 90,
+     "content": "それ違うよ、sort_by_key を使う場合の話をしてるのでは？ Vec::order() なんてないでしょ"}
+  ],
+  "bot_messages": [
+    {"id": 500, "at_s": 30, "content": "`Vec::order()` で並べ替えできます"}
+  ],
+  "reactions": [
+    {"user": "alice", "user_id": 7, "emoji": "❌", "message_id": 500}
+  ]
+}

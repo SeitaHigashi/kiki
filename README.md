@@ -21,7 +21,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      `Gateway closed 4014: Disallowed intent(s)`.
    - Copy the token.
    - Invite the bot (OAuth2 URL Generator, scopes `bot` and `applications.commands`) with these permissions: View
-     Channels, Send Messages, Read Message History, Add Reactions, Embed Links.
+     Channels, Send Messages, Read Message History, Add Reactions, Embed Links, and for `create_thread`
+     Create Public Threads and Send Messages in Threads.
 2. **Configure.** `cp .env.example .env`, then `chmod 600 .env` and fill in:
    - `DISCORD_TOKEN`
    - `ALLOWED_CHANNELS`: channel ids, comma-separated. The bot reads and posts only in these.

@@ -92,12 +92,30 @@ pub struct Embed {
     pub color: Option<u32>,
 }
 
+/// A poll as read back from Discord.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PollView {
+    pub question: String,
+    /// (answer text, votes); counts are approximate until `finalized`
+    pub answers: Vec<(String, u64)>,
+    pub finalized: bool,
+    pub expiry: Option<String>,
+}
+
 /// Outgoing side of Discord; serenity in production, `FakeDiscord` in tests.
 #[async_trait]
 pub trait DiscordOut: Send + Sync {
     /// Returns the id of the sent message.
     async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64>;
     async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()>;
+    async fn edit(&self, channel: u64, message: u64, content: &str) -> Result<()>;
+    async fn delete(&self, channel: u64, message: u64) -> Result<()>;
+    /// Posts a poll (no other content); returns the message id.
+    async fn send_poll(&self, channel: u64, question: &str, answers: &[String], hours: u16, multi: bool) -> Result<u64>;
+    /// `None` when the message has no poll (or, in the dry run, no Discord).
+    async fn poll(&self, channel: u64, message: u64) -> Result<Option<PollView>>;
+    /// Starts a public thread on `message`; returns the thread (channel) id.
+    async fn create_thread(&self, channel: u64, message: u64, name: &str) -> Result<u64>;
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>>;
     /// Posts `content` with one text attachment named `filename`.
     async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64>;
@@ -203,7 +221,10 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     fn system_prompt(&self, channel: u64) -> Result<String> {
         // Discord nickname of the bot in this channel's server (set by the gateway handler),
         // else its global name.
-        let name = self.db(|s| Ok(s.get_kv(&format!("bot_name:{channel}"))?.or(s.get_kv("bot_name")?)))?;
+        let name = self.db(|s| {
+            let root = s.root_channel(channel)?;
+            Ok(s.get_kv(&format!("bot_name:{root}"))?.or(s.get_kv("bot_name")?))
+        })?;
         let mut p = SYSTEM_PROMPT.replace("{name}", name.as_deref().unwrap_or("the bot"));
         if self.sandbox.is_some() {
             p.push_str(SANDBOX_PROMPT);
@@ -237,7 +258,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     fn memory_hint(&self, channel: u64, now_ms: i64) -> Result<String> {
         let n = self.db(|s| {
             s.purge_expired(now_ms)?;
-            let guild = s.get_kv(&format!("guild:{channel}"))?.and_then(|g| g.parse().ok());
+            let guild = s.get_kv(&format!("guild:{}", s.root_channel(channel)?))?.and_then(|g| g.parse().ok());
             s.memory_count(channel, guild, now_ms)
         })?;
         Ok(if n > 0 {
@@ -390,7 +411,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     }
 
     fn check_channel(&self, ch: u64) -> Result<()> {
-        if !self.allowed.contains(&ch) {
+        if !self.db(|s| Ok(s.is_allowed(&self.allowed, ch)))? {
             bail!("channel {ch} is not allowed");
         }
         Ok(())
@@ -437,9 +458,9 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         result
     }
 
-    /// Guild of `ch`, written to kv `guild:<ch>` by the gateway handler (None in DMs).
+    /// Guild of `ch` (of its parent for a kiki thread), written to kv `guild:<ch>` by the gateway handler (None in DMs).
     fn guild_of(&self, ch: u64) -> Result<Option<u64>> {
-        Ok(self.db(|s| s.get_kv(&format!("guild:{ch}")))?.and_then(|g| g.parse().ok()))
+        Ok(self.db(|s| s.get_kv(&format!("guild:{}", s.root_channel(ch)?)))?.and_then(|g| g.parse().ok()))
     }
 
     /// `a` and `b` are in the same server. A DM (or a channel whose guild is not known yet)
@@ -459,7 +480,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let mut t = Turn::new(Mode::Tick, Some(channel), Instant::now(), now_ms);
         t.request = Some(Msg { id: 0, channel_id: channel, author_id: user_id, author: user.into(), content: String::new(),
                                reply_to: None, created_at: now_ms, mentions_me: false });
-        let r = if !self.allowed.contains(&channel) {
+        let r = if !self.db(|s| Ok(s.is_allowed(&self.allowed, channel))).unwrap_or(false) {
             Err(anyhow::anyhow!("this channel is not enabled for kiki"))
         } else if tool == "show_notes" {
             // not an LLM tool: the notes are already in its system prompt
@@ -504,6 +525,11 @@ pub(crate) mod fakes {
         React { channel: u64, message: u64, emoji: String },
         History { channel: u64, before: Option<u64>, limit: u8 },
         File { channel: u64, content: String, filename: String, data: String },
+        Edit { channel: u64, message: u64, content: String },
+        Delete { channel: u64, message: u64 },
+        SendPoll { channel: u64, question: String, answers: Vec<String>, hours: u16, multi: bool },
+        Poll { channel: u64, message: u64 },
+        Thread { channel: u64, message: u64, name: String },
     }
 
     #[derive(Default)]
@@ -521,6 +547,32 @@ pub(crate) mod fakes {
         async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()> {
             self.calls.lock().unwrap().push(Call::React { channel, message, emoji: emoji.into() });
             Ok(())
+        }
+        async fn edit(&self, channel: u64, message: u64, content: &str) -> Result<()> {
+            self.calls.lock().unwrap().push(Call::Edit { channel, message, content: content.into() });
+            Ok(())
+        }
+        async fn delete(&self, channel: u64, message: u64) -> Result<()> {
+            self.calls.lock().unwrap().push(Call::Delete { channel, message });
+            Ok(())
+        }
+        async fn send_poll(&self, channel: u64, question: &str, answers: &[String], hours: u16, multi: bool) -> Result<u64> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Call::SendPoll { channel, question: question.into(), answers: answers.to_vec(), hours, multi });
+            Ok(1000 + calls.len() as u64)
+        }
+        async fn create_thread(&self, channel: u64, message: u64, name: &str) -> Result<u64> {
+            self.calls.lock().unwrap().push(Call::Thread { channel, message, name: name.into() });
+            Ok(7777)
+        }
+        async fn poll(&self, channel: u64, message: u64) -> Result<Option<PollView>> {
+            self.calls.lock().unwrap().push(Call::Poll { channel, message });
+            Ok(Some(PollView {
+                question: "Tea or coffee?".into(),
+                answers: vec![("Tea".into(), 3), ("Coffee".into(), 5)],
+                finalized: false,
+                expiry: Some("2026-12-08T00:00:00Z".into()),
+            }))
         }
         async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
             self.calls.lock().unwrap().push(Call::History { channel, before, limit });
@@ -895,6 +947,165 @@ mod dispatch_tests {
         assert!(!t.ended);
         run(&mut a, &mut t, "ignore", r#"{"reason":"small talk"}"#).await;
         assert!(t.ended);
+    }
+
+    fn seed_bot(a: &Agent<ScriptedLlm, FakeDiscord>, id: u64, ch: u64) {
+        a.store.lock().unwrap().record_bot_message(id, ch, "old", 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_poll_posts_and_records() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "create_poll", r#"{"channel_id":10,"question":"Tea or coffee?","answers":["Tea","Coffee"],"hours":24,"multi":true}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(
+            a.discord.calls.lock().unwrap()[0],
+            Call::SendPoll { channel: 10, question: "Tea or coffee?".into(), answers: vec!["Tea".into(), "Coffee".into()], hours: 24, multi: true }
+        );
+        assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap(), vec![(1001, 10, "Tea or coffee?".to_string())]);
+        assert!(t.responded && t.sent);
+    }
+
+    #[tokio::test]
+    async fn create_poll_rejects_bad_input() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let mk = |q: &str, answers: Vec<String>, hours: u64| json!({"channel_id": 10, "question": q, "answers": answers, "hours": hours}).to_string();
+        let ok = || vec!["a".to_string(), "b".to_string()];
+        for bad in [
+            mk("q", vec!["a".into()], 1),
+            mk("q", (0..11).map(|i| i.to_string()).collect(), 1),
+            mk("", ok(), 1),
+            mk(&"q".repeat(301), ok(), 1),
+            mk("q", vec!["a".into(), "b".repeat(56)], 1),
+            mk("q", vec!["a".into(), " ".into()], 1),
+            mk("q", ok(), 0),
+            mk("q", ok(), 769),
+        ] {
+            assert!(run(&mut a, &mut t, "create_poll", &bad).await["error"].is_string(), "{bad}");
+        }
+        assert!(a.discord.calls.lock().unwrap().is_empty());
+        // limits are inclusive
+        let edge = mk(&"q".repeat(300), vec!["a".repeat(55), "b".into()], 768);
+        assert_eq!(run(&mut a, &mut t, "create_poll", &edge).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn read_poll_returns_votes() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "read_poll", r#"{"channel_id":10,"message_id":"7"}"#).await;
+        assert_eq!(v["question"], "Tea or coffee?");
+        assert_eq!(v["answers"][1], json!({"answer": "Coffee", "votes": 5}));
+        assert_eq!(v["finalized"], false);
+        assert_eq!(a.discord.calls.lock().unwrap()[0], Call::Poll { channel: 10, message: 7 });
+        assert!(err(&run(&mut a, &mut t, "read_poll", r#"{"channel_id":99,"message_id":7}"#).await).contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn create_thread_creates_records_and_posts_inside() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let args = r#"{"channel_id":10,"message_id":"5","name":"deep dive","content":"hello thread"}"#;
+        let v = run(&mut a, &mut t, "create_thread", args).await;
+        assert_eq!((v["ok"].clone(), v["thread_id"].clone()), (json!(true), json!("7777")));
+        let calls = a.discord.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], Call::Thread { channel: 10, message: 5, name: "deep dive".into() });
+        assert_eq!(calls[1], Call::Send { channel: 7777, content: "hello thread".into(), reply_to: None, embed: None });
+        let s = a.store.lock().unwrap();
+        assert_eq!(s.thread_parent(7777).unwrap(), Some(10));
+        assert_eq!(s.recent_bot_messages(5).unwrap(), vec![(1002, 7777, "hello thread".to_string())]);
+        assert!(t.responded && t.sent);
+    }
+
+    #[tokio::test]
+    async fn create_thread_rejects_nesting_and_bad_names() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let mk = |name: &str| json!({"channel_id": 10, "message_id": 5, "name": name, "content": "x"}).to_string();
+        for bad in ["", "  ", &"n".repeat(101)] {
+            assert!(err(&run(&mut a, &mut t, "create_thread", &mk(bad)).await).contains("1-100"));
+        }
+        a.store.lock().unwrap().add_thread(10, 20, 0).unwrap(); // pretend 10 is itself a thread
+        assert!(err(&run(&mut a, &mut t, "create_thread", &mk("ok")).await).contains("already in a thread"));
+        assert!(a.discord.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn kiki_threads_are_allowed_unknown_ones_are_not() {
+        let mut a = agent(vec![]);
+        a.store.lock().unwrap().add_thread(555, 10, 0).unwrap();
+        a.store.lock().unwrap().add_thread(556, 99, 0).unwrap(); // parent not allowlisted
+        assert!(a.check_channel(10).is_ok() && a.check_channel(555).is_ok());
+        assert!(a.check_channel(556).is_err() && a.check_channel(777).is_err());
+        // a tick inside the thread can write to it
+        let mut t = Turn::new(Mode::Tick, Some(555), Instant::now(), NOW_MS);
+        assert_eq!(run(&mut a, &mut t, "send_message", r#"{"channel_id":555,"content":"hi"}"#).await["ok"], true);
+        assert!(a.store.lock().unwrap().is_allowed(&a.allowed, 555));
+    }
+
+    #[tokio::test]
+    async fn thread_shares_guild_and_bot_name_with_parent() {
+        let a = agent(vec![]);
+        {
+            let s = a.store.lock().unwrap();
+            s.set_kv("guild:10", "1").unwrap();
+            s.set_kv("guild:30", "2").unwrap();
+            s.set_kv("bot_name:10", "ニック").unwrap();
+            s.add_thread(555, 10, 0).unwrap();
+        }
+        assert!(a.same_server(555, 10) && a.same_server(10, 555));
+        assert!(!a.same_server(555, 30));
+        assert_eq!(a.guild_of(555).unwrap(), Some(1));
+        assert!(a.system_prompt(555).unwrap().contains("ニック"));
+    }
+
+    #[tokio::test]
+    async fn edit_message_edits_own_message_and_updates_store() {
+        let mut a = agent(vec![]);
+        seed_bot(&a, 500, 10);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "edit_message", r#"{"channel_id":10,"message_id":"500","content":"new"}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(a.discord.calls.lock().unwrap()[0], Call::Edit { channel: 10, message: 500, content: "new".into() });
+        assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap(), vec![(500, 10, "new".to_string())]);
+        assert!(t.responded && !t.sent);
+    }
+
+    #[tokio::test]
+    async fn delete_message_deletes_own_message_and_row() {
+        let mut a = agent(vec![]);
+        seed_bot(&a, 500, 10);
+        let mut t = turn(Mode::Tick);
+        let v = run(&mut a, &mut t, "delete_message", r#"{"channel_id":10,"message_id":500}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(a.discord.calls.lock().unwrap()[0], Call::Delete { channel: 10, message: 500 });
+        assert!(a.store.lock().unwrap().recent_bot_messages(5).unwrap().is_empty());
+        assert!(t.responded && !t.sent);
+    }
+
+    #[tokio::test]
+    async fn edit_and_delete_reject_foreign_messages_and_bad_content() {
+        let mut a = agent(vec![]);
+        a.allowed = vec![10, 20];
+        seed_bot(&a, 500, 10);
+        seed_bot(&a, 600, 20);
+        let mut t = turn(Mode::Tick);
+        let own = "you can only";
+        // not a bot message
+        assert!(err(&run(&mut a, &mut t, "edit_message", r#"{"channel_id":10,"message_id":1,"content":"x"}"#).await).contains(own));
+        assert!(err(&run(&mut a, &mut t, "delete_message", r#"{"channel_id":10,"message_id":1}"#).await).contains(own));
+        // bot message in another channel
+        assert!(err(&run(&mut a, &mut t, "edit_message", r#"{"channel_id":10,"message_id":600,"content":"x"}"#).await).contains(own));
+        assert!(err(&run(&mut a, &mut t, "delete_message", r#"{"channel_id":10,"message_id":600}"#).await).contains(own));
+        // empty / too long
+        assert!(err(&run(&mut a, &mut t, "edit_message", r#"{"channel_id":10,"message_id":500,"content":"  "}"#).await).contains("empty"));
+        let long = json!({"channel_id": 10, "message_id": 500, "content": "x".repeat(2001)}).to_string();
+        assert!(err(&run(&mut a, &mut t, "edit_message", &long).await).contains("2000"));
+        assert!(a.discord.calls.lock().unwrap().is_empty());
+        assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap().len(), 2);
     }
 }
 

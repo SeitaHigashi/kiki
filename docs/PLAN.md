@@ -8,8 +8,11 @@ This section summarises the system as it runs today. The sections after it are t
   - `read_chat`: unread messages of this channel, burst-grouped. Run once by code at turn start and embedded in the turn message; the model calls it only for messages that arrive later. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
-  - `send_message`: 2000-char split with code fences kept balanced; optional embed.
+  - `send_message`: 2000-char split with code fences kept balanced; optional embed; with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
   - `add_reaction`, `ignore`, `sleep`, `done`.
+  - `create_poll`, `read_poll`: native Discord polls (2-10 answers, 1-768 h, optional multi-select); read back votes and whether it closed.
+  - `create_thread`: public thread on a message of the current (non-thread) channel plus its first message; threads kiki created are allowed channels (see the threads revision).
+  - `edit_message`, `delete_message`: edit or delete the bot's own messages in the current channel (see the 2026-12-07 revision).
   - `schedule`, `list_schedules`, `cancel_schedule`: persistent per-channel schedules (see below).
   - `update_notes`: reflection only.
   - `save_memory`, `update_memory`, `delete_memory`, `search_memory`: persistent memories, channel or server scope, optional expiry (see the memory revision).
@@ -71,6 +74,8 @@ serenity gateway ──events──▶ SQLite inbox (messages, reactions)  ─�
 | `web_fetch(url)` | public http(s) page as plain text (≤4000 chars). Non-public addresses (loopback, private, link-local, CGNAT/tailnet, ULA) are refused per hop, connection pinned to the checked IP, ≤3 redirects, 15 s, 1 MB |
 | `send_message(channel_id, content, reply_to?, embed?)` | sends markdown or code blocks, and an embed (title, description, color) if given. Splits at 2000 chars and closes any unclosed ``` fence before sending |
 | `add_reaction(channel_id, message_id, emoji)` | Unicode emoji or a custom emoji `name:id` |
+| `edit_message(channel_id, message_id, content)` | replaces the text of one of the bot's own messages in the current channel (non-empty, ≤2000 chars, no splitting) |
+| `delete_message(channel_id, message_id)` | deletes one of the bot's own messages in the current channel |
 | `ignore(reason)` | explicitly skips the turn; the reason is logged for reflection |
 | `sleep(seconds)` | sets the next self-paced wake time |
 | `update_notes(text)` | reflection only: replaces the learned guidelines |
@@ -299,3 +304,33 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
   - Bot messages in `context` have no `reply_to`.
   - `cargo fmt` has never been applied. There is no rustfmt config, and the diff is large.
 - **Previously deferred:** exposing the tools over MCP (rmcp stdio); voice, image generation.
+
+## Revision 2026-12-07: edit/delete own messages
+
+- New tools `edit_message(channel_id, message_id, content)` and `delete_message(channel_id, message_id)`, placed after `add_reaction`. `DiscordOut` gained `edit` and `delete`.
+- Code guards: current channel only (same `check_writable`/`check_channel` as `send_message`), and the message id must be a row in `bot_messages` whose `channel_id` is the current channel, otherwise "you can only edit/delete your own messages in this channel". Edit content must be non-empty and at most 2000 chars (no splitting). Neither uses the rate limiter.
+- Both set `responded` (satisfies the mention/schedule guards' "reacted" check) but not `sent`. The store (`bot_messages` content / row) is updated only after Discord succeeded.
+- The `read_chat` hint for ❌/👎 now says to correct with `edit_message`.
+- Fixture `fixtures/dryrun-edit-own.json` (bot's wrong claim, user ❌ + objection) added; not yet run against the LLM.
+
+## Revision 2026-12-07: send_message attachments
+
+- `send_message` gets an optional `attach_path`, advertised only when the sandbox is on (`write::schemas(sandbox.is_some())`). Without a sandbox a call errors "the workspace is not enabled".
+- kiki never opens workspace paths: the file is read with `cat` inside the sandbox (`rel_path` validation, read-only run). Output past `OUTPUT_BYTES` (64 KiB) is "file too large (max 64 KiB)". Text only (stdout `String`); binary attachments would need a bytes path.
+- Sent with `DiscordOut::send_file(channel, content, basename, data)`. With an attachment the content must be at most 2000 chars (no split) and no embed; this is checked before the stale guard so a bad call does not burn the one stale refusal. Stale guard, rate limiter, `responded`/`sent` and `record_bot_message` apply unchanged (the stored text is the message content, not the file).
+- Tests: schema gating and offline error paths are unit tests; the happy path is the `#[ignore]` `real_send_message_attaches_workspace_file` (needs bubblewrap). Fixture `fixtures/dryrun-attach.json` (workspace file, user asks for it); not run against the LLM.
+
+## Revision 2026-12-07: polls
+
+- `create_poll(channel_id, question, answers[2..=10], hours[1..=768], multi?)` in `write.rs`: current channel only, stale guard, rate limiter (one message), sets `responded` and `sent`, stores the question as the bot message content. Its description suggests `schedule` to announce the result at close.
+- Limits checked in code: question 1-300 chars, answer 1-55 chars (Discord's limits; serenity 0.12.5 `CreatePoll` validates nothing and only clamps the duration to 768 h, rounded down to hours).
+- `read_poll(channel_id, message_id)` in `read.rs` (same-server channels, like `read_channel`): question, `answers` with `votes`, `finalized`, `expires_at`. Votes are approximate until finalized (Discord). Errors if the message has no poll.
+- `DiscordOut::send_poll` (`CreateMessage::poll`) and `DiscordOut::poll` (REST `ChannelId::message`, then `msg.poll`; results come from `poll.results`, `PollView` in `agent.rs`). The dry-run `LogOut` returns `None` for reads. Fixture `fixtures/dryrun-poll.json`, not yet run against the LLM.
+
+## Revision 2026-12-07: threads
+
+- `create_thread(channel_id, message_id, name, content)` in `write.rs`: current channel only and not itself a kiki thread ("already in a thread"), name 1-100 chars, stale guard, limiter. `DiscordOut::create_thread` (`ChannelId::create_thread_from_message`, default archive duration) returns the thread id; the thread is stored in table `threads(id, parent_id, created_at)`, then `content` is sent into it (split at 2000 chars, limiter per thread id, stored as bot messages of the thread). Sets `responded` and `sent`; returns `thread_id` and `message_ids`.
+- Allowlist: `ALLOWED_CHANNELS` stays static. `Store::is_allowed(allowed, ch)` = allowlisted, or a thread whose parent is allowlisted; used by the gateway handler (`Handler::permits`: message, reaction, slash command, typing) and `Agent::check_channel` / `slash_command`. A thread id that kiki did not create is still refused (so a human-made thread is not followed).
+- `Store::root_channel(ch)` (thread -> parent) is used for the guild lookup (`guild_of`, memory hint) and the bot display name (`bot_name:<parent>`), so a thread is in its parent's server for `read_channel`, background, log channel and server-scope memory.
+- A tick inside a thread has the thread id as its current channel; send/edit/react work unchanged. Channel-scope memories and schedules are keyed by the thread id (separate from the parent's). Not covered: pending `sleep` wake times are only scanned for static allowed channels, so a thread's `sleep` does not wake it; the thread's own messages still do. No GUILDS intent is added, thread archive/unarchive events are not tracked (an archived thread is re-opened by Discord when someone posts).
+- Needs the bot permissions Create Public Threads and Send Messages in Threads (README). Fixture `fixtures/dryrun-thread.json`, not yet run against the LLM.

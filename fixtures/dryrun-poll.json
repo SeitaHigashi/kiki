@@ -1,0 +1,11 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "週末のランチ、ラーメンかカレーで迷ってる"},
+    {"id": 2, "author_id": 8, "author": "bob", "at_s": 40, "read": true,
+     "content": "カレー派だけど、ラーメンも捨てがたい"},
+    {"id": 3, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 100,
+     "content": "<@999> 決まらないから、投票を立ててくれる？ 1日くらいで締め切りで"}
+  ]
+}

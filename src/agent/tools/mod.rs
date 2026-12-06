@@ -35,7 +35,7 @@ fn id(d: &str) -> Value {
 
 pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) -> Vec<Value> {
     match mode {
-        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
+        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(sandbox.is_some()), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
         Mode::Reflection => vec![control::update_notes_schema(), control::done_schema(mode)],
     }
 }
@@ -80,6 +80,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "read_chat" => self.read_chat(t, &args).await,
             "read_channel" => self.read_channel(t, &args).await,
             "read_history" => self.read_history(t, &args).await,
+            "read_poll" => self.read_poll(t, &args).await,
             "web_search" => self.web_search(t, &args).await,
             "web_fetch" => self.web_fetch(t, &args).await,
             "list_files" => self.list_files(t, &args).await,
@@ -88,6 +89,10 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             "run_command" => self.run_command(t, &args).await,
             "send_message" => self.send_message(t, &args).await,
             "add_reaction" => self.add_reaction(t, &args).await,
+            "create_poll" => self.create_poll(t, &args).await,
+            "create_thread" => self.create_thread(t, &args).await,
+            "edit_message" => self.edit_message(t, &args).await,
+            "delete_message" => self.delete_message(t, &args).await,
             "ignore" => self.ignore(t, &args).await,
             "sleep" => self.sleep(t, &args).await,
             "schedule" => self.schedule(t, &args).await,

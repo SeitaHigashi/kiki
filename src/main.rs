@@ -13,14 +13,14 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serenity::all::{
-    ChannelId, Client, Context, CreateAttachment, CreateEmbed, CreateMessage, EventHandler, GatewayIntents, GetMessages, Http,
+    ChannelId, Client, Context, CreateAttachment, CreateEmbed, CreateMessage, CreatePoll, CreatePollAnswer, CreateThread, EditMessage, EventHandler, GatewayIntents, GetMessages, Http,
     Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
     TypingStartEvent, UserId, ActivityData, ShardMessenger,
     CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction,
 };
 use tokio::sync::Notify;
 
-use agent::{Agent, DiscordOut, Embed, Sandbox, SandboxConfig, Web};
+use agent::{Agent, DiscordOut, Embed, PollView, Sandbox, SandboxConfig, Web};
 use llm::{Llm, OpenAiLlm};
 use store::{Msg, Store};
 use timing::Debouncers;
@@ -156,6 +156,11 @@ struct Handler {
 }
 
 impl Handler {
+    /// Allowlisted channel, or a thread kiki created in one.
+    fn permits(&self, ch: u64) -> bool {
+        self.store.lock().unwrap().is_allowed(&self.allowed, ch)
+    }
+
     /// Stores the bot's display name for every allowed channel of `guild`.
     fn store_name(&self, guild: u64, name: &str) {
         let store = self.store.lock().unwrap();
@@ -223,7 +228,7 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, _ctx: Context, m: DcMessage) {
-        if m.author.bot || !self.allowed.contains(&m.channel_id.get()) {
+        if m.author.bot || !self.permits(m.channel_id.get()) {
             return;
         }
         let msg = to_msg(&m, self.bot_id.load(Ordering::Relaxed));
@@ -237,7 +242,7 @@ impl EventHandler for Handler {
 
     async fn reaction_add(&self, _ctx: Context, r: Reaction) {
         let user = r.user_id.map_or(0, |u| u.get());
-        if !self.allowed.contains(&r.channel_id.get()) || user == self.bot_id.load(Ordering::Relaxed) {
+        if !self.permits(r.channel_id.get()) || user == self.bot_id.load(Ordering::Relaxed) {
             return;
         }
         let emoji = match &r.emoji {
@@ -255,7 +260,7 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: Context, i: Interaction) {
         let Interaction::Command(cmd) = i else { return };
         let say = |text: &str| CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true));
-        let r = if !self.allowed.contains(&cmd.channel_id.get()) {
+        let r = if !self.permits(cmd.channel_id.get()) {
             cmd.create_response(&ctx.http, say("このチャンネルでは使えません")).await
         } else if let Some((tool, args)) = slash::to_tool(&cmd.data.name, &cmd.data.options()) {
             // a tick may hold the agent for several seconds; Discord wants an ack within 3 s
@@ -280,7 +285,7 @@ impl EventHandler for Handler {
     }
 
     async fn typing_start(&self, _ctx: Context, ev: TypingStartEvent) {
-        if self.allowed.contains(&ev.channel_id.get()) && ev.user_id.get() != self.bot_id.load(Ordering::Relaxed) {
+        if self.permits(ev.channel_id.get()) && ev.user_id.get() != self.bot_id.load(Ordering::Relaxed) {
             self.debouncer.lock().unwrap().on_typing(ev.channel_id.get(), Instant::now());
             self.notify.notify_one();
         }
@@ -327,6 +332,43 @@ impl DiscordOut for SerenityOut {
         let rt = parsed.map_err(|_| anyhow!("invalid emoji: {emoji}"))?;
         self.http.create_reaction(ChannelId::new(channel), MessageId::new(message), &rt).await?;
         Ok(())
+    }
+
+    async fn edit(&self, channel: u64, message: u64, content: &str) -> Result<()> {
+        ChannelId::new(channel).edit_message(&self.http, MessageId::new(message), EditMessage::new().content(content)).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, channel: u64, message: u64) -> Result<()> {
+        ChannelId::new(channel).delete_message(&self.http, MessageId::new(message)).await?;
+        Ok(())
+    }
+
+    async fn send_poll(&self, channel: u64, question: &str, answers: &[String], hours: u16, multi: bool) -> Result<u64> {
+        let answers = answers.iter().map(|a| CreatePollAnswer::new().text(a)).collect();
+        let mut poll = CreatePoll::new().question(question).answers(answers).duration(Duration::from_secs(u64::from(hours) * 3600));
+        if multi {
+            poll = poll.allow_multiselect();
+        }
+        Ok(ChannelId::new(channel).send_message(&self.http, CreateMessage::new().poll(poll)).await?.id.get())
+    }
+
+    async fn create_thread(&self, channel: u64, message: u64, name: &str) -> Result<u64> {
+        let t = ChannelId::new(channel).create_thread_from_message(&self.http, MessageId::new(message), CreateThread::new(name)).await?;
+        Ok(t.id.get())
+    }
+
+    async fn poll(&self, channel: u64, message: u64) -> Result<Option<PollView>> {
+        let m = ChannelId::new(channel).message(&self.http, MessageId::new(message)).await?;
+        Ok(m.poll.map(|p| {
+            let count = |id| p.results.as_ref().and_then(|r| r.answer_counts.iter().find(|c| c.id == id)).map_or(0, |c| c.count);
+            PollView {
+                question: p.question.text.clone().unwrap_or_default(),
+                answers: p.answers.iter().map(|a| (a.poll_media.text.clone().unwrap_or_default(), count(a.answer_id))).collect(),
+                finalized: p.results.as_ref().is_some_and(|r| r.is_finalized),
+                expiry: p.expiry.map(|t| t.to_string()),
+            }
+        }))
     }
 
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
@@ -599,6 +641,26 @@ impl DiscordOut for LogOut {
     async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()> {
         tracing::info!(channel, message, emoji, "[dry-run] add_reaction");
         Ok(())
+    }
+    async fn edit(&self, channel: u64, message: u64, content: &str) -> Result<()> {
+        tracing::info!(channel, message, content, "[dry-run] edit_message");
+        Ok(())
+    }
+    async fn delete(&self, channel: u64, message: u64) -> Result<()> {
+        tracing::info!(channel, message, "[dry-run] delete_message");
+        Ok(())
+    }
+    async fn send_poll(&self, channel: u64, question: &str, answers: &[String], hours: u16, multi: bool) -> Result<u64> {
+        tracing::info!(channel, question, ?answers, hours, multi, "[dry-run] create_poll");
+        Ok(9_000 + self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+    async fn create_thread(&self, channel: u64, message: u64, name: &str) -> Result<u64> {
+        tracing::info!(channel, message, name, "[dry-run] create_thread");
+        Ok(9_000 + self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+    async fn poll(&self, channel: u64, message: u64) -> Result<Option<PollView>> {
+        tracing::info!(channel, message, "[dry-run] read_poll (none)");
+        Ok(None)
     }
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
         tracing::info!(channel, ?before, limit, "[dry-run] read_history (empty)");

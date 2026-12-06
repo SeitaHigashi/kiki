@@ -1,0 +1,15 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "read": true,
+     "content": "SQLiteのWALモードって、複数プロセスから同時に書き込むときどう挙動する？"},
+    {"id": 2, "author_id": 8, "author": "bob", "at_s": 45, "read": true,
+     "content": "書き込みは常に1つだけ。他は SQLITE_BUSY を待つことになる。busy_timeout は設定した？"},
+    {"id": 3, "author_id": 7, "author": "alice", "at_s": 90, "read": true,
+     "content": "設定してない…。あと checkpoint のタイミングで読み取りが遅くなるって聞いたんだけど本当？"},
+    {"id": 4, "author_id": 8, "author": "bob", "at_s": 130, "read": true,
+     "content": "wal_autocheckpoint のページ数次第。長い読み取りトランザクションがあると WAL が肥大化する話もあって、長くなりそう"},
+    {"id": 5, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 170,
+     "content": "<@999> この話が長くなってきたから、スレッドに移して続きを整理してくれる？"}
+  ]
+}

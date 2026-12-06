@@ -48,7 +48,7 @@ pub(super) fn schemas() -> Vec<Value> {
              `context` (if present) is the earlier conversation of the last 3 hours, already handled, including your own messages (author \"you (bot)\"): \
              use it to understand follow-ups, do not respond to it again. \
              `reactions_to_you` (if present) are new reactions on your own messages: feedback. \
-             ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: reconsider and correct if wrong. \
+             ❓/🤔: clarify or expand (send_message with reply_to = your message). ❌/👎: if you were wrong, correct it with edit_message. \
              Otherwise usually ignore. Never thank people for reactions.",
             json!({"channel_id": id("optional; must be the current channel"), "limit": {"type": "integer"}}),
             &[],
@@ -64,6 +64,12 @@ pub(super) fn schemas() -> Vec<Value> {
             "Fetch older messages of a channel from Discord for more context.",
             json!({"channel_id": id("channel id"), "before_id": id("optional message id"), "limit": {"type": "integer"}}),
             &["channel_id"],
+        ),
+        tool(
+            "read_poll",
+            "Read a poll message of this server: question, votes per answer, whether it is closed, expiry.",
+            json!({"channel_id": id("channel id"), "message_id": id("poll message id")}),
+            &["channel_id", "message_id"],
         ),
     ]
 }
@@ -115,6 +121,14 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
         let blocks = self.db(|s| blocks_json(s, s.recent(ch, limit)?))?;
         Ok(json!({"blocks": blocks}))
+    }
+
+    pub(super) async fn read_poll(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
+        let ch = req_id(args, "channel_id")?;
+        self.check_readable(t, ch)?;
+        let p = self.discord.poll(ch, req_id(args, "message_id")?).await?.ok_or_else(|| anyhow!("that message has no poll"))?;
+        let answers: Vec<Value> = p.answers.iter().map(|(text, votes)| json!({"answer": text, "votes": votes})).collect();
+        Ok(json!({"question": p.question, "answers": answers, "finalized": p.finalized, "expires_at": p.expiry}))
     }
 
     pub(super) async fn read_history(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {

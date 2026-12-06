@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS bot_messages (
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS threads (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS pending_reactions (
     message_id INTEGER NOT NULL,
     channel_id INTEGER NOT NULL,
@@ -309,9 +310,50 @@ impl Store {
         if n == 0 {
             return Ok(None);
         }
-        self.conn.query_row("SELECT channel_id FROM bot_messages WHERE id = ?1", params![message_id as i64], |r| {
-            r.get::<_, i64>(0).map(|c| Some(c as u64))
-        })
+        self.bot_message_channel(message_id)
+    }
+
+    pub fn add_thread(&self, id: u64, parent_id: u64, created_at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO threads (id, parent_id, created_at) VALUES (?1, ?2, ?3)",
+            params![id as i64, parent_id as i64, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// The channel a thread kiki created hangs off; None for any other id.
+    pub fn thread_parent(&self, id: u64) -> rusqlite::Result<Option<u64>> {
+        self.conn
+            .query_row("SELECT parent_id FROM threads WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
+            .optional()
+            .map(|p| p.map(|p| p as u64))
+    }
+
+    /// `ch` itself, or its parent when it is a kiki thread: where guild and bot name are looked up.
+    pub fn root_channel(&self, ch: u64) -> rusqlite::Result<u64> {
+        Ok(self.thread_parent(ch)?.unwrap_or(ch))
+    }
+
+    /// `ch` is an allowlisted channel or a thread kiki created in one.
+    pub fn is_allowed(&self, allowed: &[u64], ch: u64) -> bool {
+        allowed.contains(&ch) || self.thread_parent(ch).ok().flatten().is_some_and(|p| allowed.contains(&p))
+    }
+
+    pub fn bot_message_channel(&self, id: u64) -> rusqlite::Result<Option<u64>> {
+        self.conn
+            .query_row("SELECT channel_id FROM bot_messages WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
+            .optional()
+            .map(|c| c.map(|c| c as u64))
+    }
+
+    pub fn edit_bot_message(&self, id: u64, content: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE bot_messages SET content = ?2 WHERE id = ?1", params![id as i64, content])?;
+        Ok(())
+    }
+
+    pub fn delete_bot_message(&self, id: u64) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM bot_messages WHERE id = ?1", params![id as i64])?;
+        Ok(())
     }
 
     #[cfg(test)]

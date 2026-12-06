@@ -324,6 +324,21 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         self.sandbox.as_ref().ok_or_else(|| anyhow!("the workspace is not enabled"))
     }
 
+    /// The `attach_path` file of a send_message as (filename, text), read through the sandbox.
+    // ponytail: text-only via stdout String, binary attachments need a bytes path
+    pub(super) async fn read_attachment(&self, args: &Value) -> Result<Option<(String, String)>> {
+        if !super::write::has_attach_path(args) {
+            return Ok(None);
+        }
+        let path = rel_path(args, "attach_path", None)?;
+        let o = self.sandbox()?.run_ok(&["cat", path], Opts::default()).await?;
+        if o.cut {
+            bail!("file too large (max {} KiB)", OUTPUT_BYTES >> 10);
+        }
+        let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("attachment.txt");
+        Ok(Some((name.to_string(), o.stdout)))
+    }
+
     pub(super) async fn list_files(&mut self, _t: &mut Turn, args: &Value) -> Result<Value> {
         let path = rel_path(args, "path", Some("."))?;
         let o = self.sandbox()?.run_ok(&["find", path, "-maxdepth", "2"], Opts::default()).await?;
@@ -478,6 +493,32 @@ mod tests {
         assert!(schemas(Some(&s))[3]["function"]["description"].as_str().unwrap().contains("pypi.org"));
     }
 
+    #[test]
+    fn attach_path_only_advertised_with_a_sandbox() {
+        use crate::agent::Mode;
+        let has = |sb: Option<&Sandbox>| {
+            let all = super::super::tool_schemas(Mode::Tick, None, sb);
+            let send = all.iter().find(|s| s["function"]["name"] == "send_message").unwrap();
+            send["function"]["parameters"]["properties"].get("attach_path").is_some()
+        };
+        assert!(!has(None));
+        assert!(has(Some(&fake())));
+    }
+
+    #[tokio::test]
+    async fn attach_path_errors_offline() {
+        use crate::agent::fakes::agent;
+        use crate::agent::Mode;
+        let mut a = agent(vec![]);
+        let mut t = crate::agent::Turn::new(Mode::Tick, Some(10), std::time::Instant::now(), 1_000_000);
+        let v: Value = serde_json::from_str(&a.dispatch(&mut t, "send_message", r#"{"channel_id":10,"content":"x","attach_path":"a.txt"}"#).await).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("workspace is not enabled"), "{v}");
+        let long = json!({"channel_id": 10, "content": "x".repeat(2001), "attach_path": "a.txt"}).to_string();
+        let v: Value = serde_json::from_str(&a.dispatch(&mut t, "send_message", &long).await).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("at most 2000"), "{v}");
+        assert!(a.discord.calls.lock().unwrap().is_empty());
+    }
+
     // ---- Real sandbox. Needs KIKI_BWRAP / KIKI_SANDBOX_TOOLS / KIKI_SANDBOX_CLOSURE (the dev shell
     // sets them) and a systemd user manager. Not run in `nix build`: user namespaces don't nest
     // reliably in the build sandbox. Run: cargo test sandbox -- --ignored --test-threads=1
@@ -554,6 +595,34 @@ mod tests {
         assert!(!o.stdout.starts_with("0\n"), "{}", o.stdout);
         assert!(o.stdout.contains("CapEff:\t0000000000000000"), "{}", o.stdout);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    async fn send(a: &mut Agent<crate::agent::fakes::ScriptedLlm, crate::agent::fakes::FakeDiscord>, t: &mut Turn, args: Value) -> Value {
+        serde_json::from_str(&a.dispatch(t, "send_message", &args.to_string()).await).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs real bubblewrap"]
+    async fn real_send_message_attaches_workspace_file() {
+        use crate::agent::fakes::{agent, Call};
+        use crate::agent::Mode;
+        let ws = tmp("attach");
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        std::fs::write(ws.join("out/report.txt"), "hello\n").unwrap();
+        std::fs::write(ws.join("big.txt"), "x".repeat(OUTPUT_BYTES + 1)).unwrap();
+        let mut a = agent(vec![]);
+        a.sandbox = Some(real(&ws, vec![]));
+        let mut t = crate::agent::Turn::new(Mode::Tick, Some(10), std::time::Instant::now(), 1_000_000);
+        let v = send(&mut a, &mut t, json!({"channel_id": 10, "content": "here", "attach_path": "out/report.txt"})).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let v = send(&mut a, &mut t, json!({"channel_id": 10, "content": "here", "attach_path": "big.txt"})).await;
+        assert!(v["error"].as_str().unwrap().contains("file too large"), "{v}");
+        let v = send(&mut a, &mut t, json!({"channel_id": 10, "content": "here", "attach_path": "../etc/passwd"})).await;
+        assert!(v["error"].as_str().unwrap().contains("relative"), "{v}");
+        let calls = a.discord.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], Call::File { channel: 10, content: "here".into(), filename: "report.txt".into(), data: "hello\n".into() });
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 
     #[tokio::test]
