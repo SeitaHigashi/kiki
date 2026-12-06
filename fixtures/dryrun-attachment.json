@@ -1,0 +1,7 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> このファイル何をするスクリプトか教えて\n[attachment: hello.md (text/plain; charset=utf-8, 400 bytes) https://raw.githubusercontent.com/rust-lang/rust-by-example/master/src/hello.md]"}
+  ]
+}

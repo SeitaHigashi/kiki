@@ -280,6 +280,10 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 ## Revision 2026-12-06: /notes
 - `/notes` (Manage Server) shows the learned reflection notes (`kv.notes`). Handled in `Agent::slash_command` as `show_notes`, not an LLM tool: the model already sees the notes in its system prompt. Admin-only because the notes are global, learned from every server.
 
+## Revision 2026-12-06: text attachments
+- `to_msg` appends one `[attachment: name (content_type, size bytes) url]` line per attachment to the stored `content`; no schema change. The model reads text ones with `web_fetch`.
+- `web_fetch` no longer rejects a non-text content-type outright: it accepts the body when it is valid UTF-8 without NUL (Discord serves many code/log files as `application/octet-stream`). Images stay unreadable (the model has no vision).
+
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).

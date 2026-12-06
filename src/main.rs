@@ -104,11 +104,18 @@ fn to_msg(m: &DcMessage, bot_id: u64) -> Msg {
         channel_id: m.channel_id.get(),
         author_id: m.author.id.get(),
         author: m.author.display_name().to_string(),
-        content: m.content.clone(),
+        content: m.content.clone() + &attachment_lines(&m.attachments),
         reply_to: m.message_reference.as_ref().and_then(|r| r.message_id).map(|id| id.get()),
         created_at: m.timestamp.unix_timestamp() * 1000,
         mentions_me: m.guild_id.is_none() || (bot_id != 0 && m.mentions_user_id(UserId::new(bot_id))),
     }
+}
+
+/// One `[attachment: name (type, size bytes) url]` line per file, so the LLM can web_fetch text ones.
+fn attachment_lines(atts: &[serenity::all::Attachment]) -> String {
+    atts.iter()
+        .map(|a| format!("\n[attachment: {} ({}, {} bytes) {}]", a.filename, a.content_type.as_deref().unwrap_or("?"), a.size, a.url))
+        .collect()
 }
 
 /// Stores a reaction; a pending one (non-ack, on a bot message) feeds the channel's
@@ -728,6 +735,16 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
+
+    #[test]
+    fn attachments_become_lines() {
+        let a: serenity::all::Attachment = serde_json::from_value(serde_json::json!({
+            "id": "1", "filename": "log.txt", "size": 12, "url": "https://cdn.discordapp.com/x/log.txt",
+            "proxy_url": "https://media.discordapp.net/x/log.txt", "content_type": "text/plain; charset=utf-8"
+        }))
+        .unwrap();
+        assert_eq!(attachment_lines(&[a]), "\n[attachment: log.txt (text/plain; charset=utf-8, 12 bytes) https://cdn.discordapp.com/x/log.txt]");
+    }
 
     #[test]
     fn old_single_channel_fixtures_still_load() {
