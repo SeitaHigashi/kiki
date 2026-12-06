@@ -135,6 +135,8 @@ struct Handler {
     debouncer: Arc<Mutex<Debouncers>>,
     notify: Arc<Notify>,
     allowed: Vec<u64>,
+    /// LOG_CHANNELS; only their guild is resolved (kv `guild:<ch>`), they are never read
+    log_channels: Vec<u64>,
     bot_id: AtomicU64,
     /// (allowed channel, its guild), filled on `ready`; DM channels are absent.
     channel_guilds: Mutex<Vec<(u64, u64)>>,
@@ -179,7 +181,15 @@ impl EventHandler for Handler {
             }
         }
         *self.channel_guilds.lock().unwrap() = guilds.clone();
-        for &(ch, g) in &guilds {
+        let mut logs = Vec::new();
+        for &ch in &self.log_channels {
+            match ChannelId::new(ch).to_channel(&ctx).await {
+                Ok(Channel::Guild(gc)) => logs.push((ch, gc.guild_id.get())),
+                Ok(_) => tracing::warn!(channel = ch, "log channel is not a server channel"),
+                Err(e) => tracing::warn!(channel = ch, error = %e, "resolving log channel failed"),
+            }
+        }
+        for &(ch, g) in guilds.iter().chain(&logs) {
             if let Err(e) = self.store.lock().unwrap().set_kv(&format!("guild:{ch}"), &g.to_string()) {
                 tracing::error!(error = %e, "storing guild failed");
             }
@@ -431,15 +441,24 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
     }
 }
 
-async fn run_bot() -> Result<()> {
-    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN is not set")?;
-    let allowed: Vec<u64> = env_or("ALLOWED_CHANNELS", "")
+/// Comma-separated channel ids from env `key` (empty when unset).
+fn channel_ids(key: &str) -> Result<Vec<u64>> {
+    env_or(key, "")
         .split(',')
         .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().parse().with_context(|| format!("bad channel id in ALLOWED_CHANNELS: {s}")))
-        .collect::<Result<_>>()?;
+        .map(|s| s.trim().parse().with_context(|| format!("bad channel id in {key}: {s}")))
+        .collect()
+}
+
+async fn run_bot() -> Result<()> {
+    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN is not set")?;
+    let allowed = channel_ids("ALLOWED_CHANNELS")?;
     if allowed.is_empty() {
         bail!("ALLOWED_CHANNELS is empty");
+    }
+    let log_channels = channel_ids("LOG_CHANNELS")?;
+    if let Some(c) = log_channels.iter().find(|c| allowed.contains(c)) {
+        bail!("channel {c} is in both LOG_CHANNELS and ALLOWED_CHANNELS");
     }
     let store = Arc::new(Mutex::new(Store::open(&env_or("DB_PATH", "kiki.db"))?));
     let debouncer = Arc::new(Mutex::new(Debouncers::default()));
@@ -457,6 +476,7 @@ async fn run_bot() -> Result<()> {
         debouncer: debouncer.clone(),
         notify: notify.clone(),
         allowed: allowed.clone(),
+        log_channels: log_channels.clone(),
         bot_id: AtomicU64::new(0),
         channel_guilds: Mutex::default(),
         shard: shard.clone(),
@@ -472,6 +492,7 @@ async fn run_bot() -> Result<()> {
     agent.tz_offset_h = tz_offset_from_env()?;
     agent.web = Some(web);
     agent.sandbox = sandbox;
+    agent.log_channels = log_channels;
     tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx));
     client.start().await?;
     Ok(())
