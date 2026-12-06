@@ -99,6 +99,8 @@ pub trait DiscordOut: Send + Sync {
     async fn send(&self, channel: u64, content: &str, reply_to: Option<u64>, embed: Option<&Embed>) -> Result<u64>;
     async fn react(&self, channel: u64, message: u64, emoji: &str) -> Result<()>;
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>>;
+    /// Posts `content` with one text attachment named `filename`.
+    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -293,6 +295,12 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, mut t: Turn, system: String, user: String) -> Result<Outcome> {
         let tools = tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref());
+        if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
+            let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
+            if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{}.md", t.now_ms), &data).await {
+                tracing::warn!(error = %e, "posting initial context failed");
+            }
+        }
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
         for _ in 0..self.max_steps {
             let reply = self.llm.chat(&msgs, &tools).await?;
@@ -484,6 +492,7 @@ pub(crate) mod fakes {
         Send { channel: u64, content: String, reply_to: Option<u64>, embed: Option<Embed> },
         React { channel: u64, message: u64, emoji: String },
         History { channel: u64, before: Option<u64>, limit: u8 },
+        File { channel: u64, content: String, filename: String, data: String },
     }
 
     #[derive(Default)]
@@ -505,6 +514,11 @@ pub(crate) mod fakes {
         async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>> {
             self.calls.lock().unwrap().push(Call::History { channel, before, limit });
             Ok(vec![])
+        }
+        async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Call::File { channel, content: content.into(), filename: filename.into(), data: data.into() });
+            Ok(1000 + calls.len() as u64)
         }
     }
 
@@ -989,6 +1003,24 @@ mod loop_tests {
         assert!(!bg.contains(&"あ".repeat(201)), "{bg}");
         assert!(!system.contains("current-channel text"));
         assert!(!system.contains("other-server text") && !system.contains("dm text"), "{bg}");
+    }
+
+    #[tokio::test]
+    async fn tick_posts_its_initial_context_to_the_log_channel() {
+        let mut a = agent(vec![]);
+        a.log_channels = vec![900];
+        {
+            let s = a.store.lock().unwrap();
+            s.insert_message(&msg(1, 7, 0, "x")).unwrap();
+            s.set_kv("guild:10", "1").unwrap();
+            s.set_kv("guild:900", "1").unwrap();
+        }
+        a.tick(10, Instant::now(), 0).await.unwrap();
+        let calls = a.discord.calls.lock().unwrap();
+        let Some(Call::File { channel, filename, data, .. }) = calls.first() else { panic!("{calls:?}") };
+        assert_eq!((*channel, filename.as_str()), (900, "context-10-0.md"));
+        let sent = &a.llm.requests.lock().unwrap()[0];
+        assert_eq!(*data, format!("# system\n\n{}\n\n# user\n\n{}\n", sent[0].content.as_deref().unwrap(), sent[1].content.as_deref().unwrap()));
     }
 
     #[tokio::test]
