@@ -249,17 +249,22 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// One turn about one channel.
     pub async fn tick(&mut self, channel: u64, now: Instant, now_ms: i64) -> Result<Outcome> {
-        let (unread, reactions) = self.db(|s| Ok((s.unread_count(Some(channel))?, s.pending_reaction_count(channel)?)))?;
-        let extra = if reactions > 0 { format!(" and {reactions} new reactions to your messages") } else { String::new() };
+        let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
+        let chat = self.initial_chat(&mut t).await?;
         let user = format!(
-            "New turn for channel {channel}. Current time: {}. There are {} unread messages{extra} in channel {channel}. \
-             Call read_chat, then decide: reply, react, or ignore.{}",
+            "New turn for channel {channel}. Current time: {}.{}\n{chat}\nDecide: reply, react, or ignore.",
             fmt_local(now_ms, self.tz_offset_h),
-            unread - reactions,
             self.memory_hint(channel, now_ms)?
         );
         let system = self.system_prompt(channel)?;
-        self.run_loop(Turn::new(Mode::Tick, Some(channel), now, now_ms), system, user).await
+        self.run_loop(t, system, user).await
+    }
+
+    /// The turn channel's chat, read (and marked read) up front the way `read_chat` does,
+    /// so the model starts with it instead of having to call the tool first.
+    async fn initial_chat(&mut self, t: &mut Turn) -> Result<String> {
+        let v = self.run_tool(t, "read_chat", "{}").await?;
+        Ok(format!("Chat (what read_chat returns):\n{v}"))
     }
 
     /// A turn that runs due schedules of `channel`. They are advanced first, so a failing
@@ -278,17 +283,16 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
                 s.prompt
             ));
         }
-        let unread = self.db(|s| s.unread_count(Some(channel)))?;
+        let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
+        t.must_post = true;
+        let chat = self.initial_chat(&mut t).await?;
         let user = format!(
             "Scheduled turn for channel {channel}. Current time: {}.\nScheduled task(s) due now:\n{tasks}\
-             Do the task(s) and post the result in this channel with send_message. \
-             There are also {unread} unread messages in channel {channel}: call read_chat first.{}",
+             Do the task(s) and post the result in this channel with send_message.{}\n{chat}",
             fmt_local(now_ms, self.tz_offset_h),
             self.memory_hint(channel, now_ms)?
         );
         let system = self.system_prompt(channel)?;
-        let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
-        t.must_post = true;
         self.run_loop(t, system, user).await
     }
 
@@ -800,7 +804,7 @@ mod dispatch_tests {
         a.tick(10, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
         let user = reqs[0][1].content.as_deref().unwrap();
-        assert!(user.contains("0 unread messages and 1 new reactions to your messages"), "{user}");
+        assert!(user.contains("reactions_to_you") && user.contains("🤔"), "{user}");
     }
 
     #[tokio::test]
@@ -898,9 +902,8 @@ mod loop_tests {
     }
 
     #[tokio::test]
-    async fn read_chat_then_react_then_done() {
+    async fn chat_in_turn_message_then_react_then_done() {
         let mut a = agent(vec![
-            reply(vec![call("read_chat", json!({}))]),
             reply(vec![call("add_reaction", json!({"channel_id": "10", "message_id": "1", "emoji": "🎉"}))]),
             reply(vec![call("done", json!({}))]),
         ]);
@@ -908,18 +911,14 @@ mod loop_tests {
 
         let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
-        assert_eq!(names(&o), ["read_chat", "add_reaction", "done"]);
+        assert_eq!(names(&o), ["add_reaction", "done"], "read_chat is optional now");
         assert_eq!(*a.discord.calls.lock().unwrap(), vec![Call::React { channel: 10, message: 1, emoji: "🎉".into() }]);
 
         let reqs = a.llm.requests.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0][0].role, "system");
-        assert!(reqs[0][0].content.as_deref().unwrap().contains("read_chat"));
-        assert!(reqs[0][1].content.as_deref().unwrap().contains("1 unread"));
-        let tool_msg = reqs[1].last().unwrap();
-        assert_eq!(tool_msg.role, "tool");
-        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_read_chat"));
-        assert!(tool_msg.content.as_deref().unwrap().contains("deploy succeeded!"));
+        assert!(reqs[0][1].content.as_deref().unwrap().contains("deploy succeeded!"), "chat is in the turn message");
+        assert_eq!(a.store.lock().unwrap().unread_count(Some(10)).unwrap(), 0, "marked read up front");
     }
 
     #[tokio::test]
@@ -956,7 +955,7 @@ mod loop_tests {
         a.tick(20, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
         let user = reqs[0][1].content.as_deref().unwrap();
-        assert!(user.contains("2 unread") && user.contains("channel 20"), "{user}");
+        assert!(user.contains("\"b\"") && user.contains("\"c\"") && user.contains("channel 20"), "{user}");
         assert!(!user.contains("10"), "{user}");
     }
 

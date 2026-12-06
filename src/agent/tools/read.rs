@@ -43,7 +43,8 @@ pub(super) fn schemas() -> Vec<Value> {
     vec![
         tool(
             "read_chat",
-            "Read unread messages of the current channel (and mark them read). Consecutive posts by one author are grouped into one block. \
+            "Read unread messages of the current channel (and mark them read). The turn message already holds what was unread at the start: \
+             call this only when a tool result shows `new_unread`. Consecutive posts by one author are grouped into one block. \
              `context` (if present) is the earlier conversation of the last 3 hours, already handled, including your own messages (author \"you (bot)\"): \
              use it to understand follow-ups, do not respond to it again. \
              `reactions_to_you` (if present) are new reactions on your own messages: feedback. \

@@ -314,6 +314,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn pending_reaction_count(&self, channel: u64) -> rusqlite::Result<usize> {
         self.conn.query_row(
             "SELECT COUNT(*) FROM pending_reactions WHERE seen = 0 AND channel_id = ?1",

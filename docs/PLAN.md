@@ -5,7 +5,7 @@ This section summarises the system as it runs today. The sections after it are t
 
 - **Flow:** the serenity gateway only stores events in SQLite. Debounce is per channel: messages and typing extend it, a mention shortens it to 1.5 s, and it is capped at 30 s. A serial worker in `run_ticks` ticks the due channels one at a time. Each tick is a fresh agent loop over a single channel (system prompt + `notes` + background from other channels of the same server; Ralph-style, no carried context); `max_steps` = 15. Reflection rewrites `notes` after 10 bot messages, or after 6 h if the bot said anything.
 - **Tools:**
-  - `read_chat`: unread messages of this channel, burst-grouped. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
+  - `read_chat`: unread messages of this channel, burst-grouped. Run once by code at turn start and embedded in the turn message; the model calls it only for messages that arrive later. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
   - `send_message`: 2000-char split with code fences kept balanced; optional embed.
@@ -273,7 +273,10 @@ tick. Dry-run fixtures: `guild_id` now applies to all fixture channels; the xcha
 `run_loop` posts each tick's system prompt and first user message to the server's log channel
 as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the first LLM call.
 
-## Backlog (not started)
+## Revision 2026-12-06: chat in the turn message, read_chat optional
+- `tick` and `scheduled_tick` run `read_chat` themselves before the loop (`Agent::initial_chat`) and put its JSON (`blocks`, `context`, `reactions_to_you`) in the turn message. Same side effects as the tool: marks read, sets `Turn.mentioned` / `Turn.request`. It is not recorded in `Outcome.calls`.
+- The prompt no longer says "call `read_chat` first". The tool stays: the model calls it only when a tool result shows `new_unread` (the `send_message` stale guard still points there). Saves one LLM round trip per tick.
+
 - **Memory:** a reflection pass that merges or prunes memories; per-user "forget everything about me" (needs a `subject_user_id` column); pin or last-used tracking; FTS5 trigram search once the 200-per-scope cap grows.
 - **Sandbox:** hard workspace quota (ZFS dataset, needs root); systemd unit hardening for kiki itself (`ProtectSystem=strict`, `ReadWritePaths` = DB + workspace); a seccomp filter for the sandbox.
 - **Always-on:** NixOS module + systemd unit, with the token via agenix. Today the bot is started from a shell and stops with it. Schedules do not fire while the process is down; each missed one fires once, late, on the next start (recurring ones then skip to their next future slot).
