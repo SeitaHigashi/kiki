@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{id, req_id, req_str, tool};
 use crate::agent::{fmt_local, parse_local, truncate, Agent, DiscordOut, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 
 const MAX_SCHEDULES_PER_CHANNEL: usize = 20;
 const MAX_SCHEDULE_PROMPT_CHARS: usize = 1000;

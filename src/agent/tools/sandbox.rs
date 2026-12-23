@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::{egress, tool};
 use crate::agent::{truncate, Agent, DiscordOut, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 
 /// Bytes kept per stream; the rest is drained and dropped so the child never blocks on a full pipe.
 const OUTPUT_BYTES: usize = 64 << 10;

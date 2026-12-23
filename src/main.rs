@@ -1,5 +1,4 @@
 mod agent;
-mod llm;
 mod slash;
 mod split;
 mod store;
@@ -21,7 +20,7 @@ use serenity::all::{
 use tokio::sync::Notify;
 
 use agent::{Agent, DiscordOut, Embed, PollView, Sandbox, SandboxConfig, Web};
-use llm::{Llm, OpenAiLlm};
+use gotoku::{Llm, OpenAiLlm};
 use store::{Msg, Store};
 use timing::Debouncers;
 
@@ -43,9 +42,10 @@ fn llm_from_env() -> Result<OpenAiLlm> {
     let mut llm = OpenAiLlm::new(
         &env_or("LLM_BASE_URL", "http://127.0.0.1:8888/v1"),
         &env_or("LLM_MODEL", "ternary-bonsai-2.5-27b"),
-        // "none" disables thinking; this model also accepts low | medium | xhigh (not "high").
-        &env_or("LLM_REASONING_EFFORT", "none"),
     )?;
+    // "none" disables thinking; this model also accepts low | medium | xhigh (not "high").
+    llm.reasoning_effort = Some(env_or("LLM_REASONING_EFFORT", "none"));
+    llm.stream = false;
     // "required" forces a tool call every step (no NoToolCall ends); "auto" restores the server default.
     llm.tool_choice = Some(env_or("LLM_TOOL_CHOICE", "required")).filter(|v| v != "auto");
     Ok(llm)

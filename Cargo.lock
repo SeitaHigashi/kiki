@@ -374,6 +374,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gotoku"
+version = "0.1.0"
+source = "git+https://github.com/SeitaHigashi/gotoku#c19efc1628b340d83f9527e77f227d8470d8b41d"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -623,6 +638,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "gotoku",
  "reqwest",
  "rusqlite",
  "serde",

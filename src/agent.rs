@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 
+use gotoku::{Llm, Message, ToolCall};
 #[cfg(test)]
-use crate::llm::FunctionCall;
-use crate::llm::{Llm, Message, ToolCall};
+use gotoku::{llm::FunctionCall, Delta, Reply};
 use crate::store::{Msg, Schedule, Store};
 use crate::timing::RateLimiter;
 
@@ -328,7 +328,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         }
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
         for _ in 0..self.max_steps {
-            let reply = self.llm.chat(&msgs, &tools).await?;
+            let reply = self.llm.chat(&msgs, &tools, &mut |_| {}).await?.message;
             let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
             msgs.push(reply);
             if calls.is_empty() {
@@ -512,10 +512,10 @@ pub(crate) mod fakes {
 
     #[async_trait]
     impl Llm for ScriptedLlm {
-        async fn chat(&self, messages: &[Message], _tools: &[Value]) -> Result<Message> {
+        async fn chat(&self, messages: &[Message], _tools: &[Value], _: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
             self.requests.lock().unwrap().push(messages.to_vec());
             let next = self.replies.lock().unwrap().pop_front();
-            Ok(next.unwrap_or_else(|| Message::new("assistant", "")))
+            Ok(Reply { message: next.unwrap_or_else(|| Message::new("assistant", "")), ..Default::default() })
         }
     }
 
@@ -862,7 +862,7 @@ mod dispatch_tests {
         }
         a.tick(10, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        let user = reqs[0][1].content.as_deref().unwrap();
+        let user = &reqs[0][1].text();
         assert!(user.contains("reactions_to_you") && user.contains("🤔"), "{user}");
     }
 
@@ -1135,7 +1135,7 @@ mod loop_tests {
         let reqs = a.llm.requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0][0].role, "system");
-        assert!(reqs[0][1].content.as_deref().unwrap().contains("deploy succeeded!"), "chat is in the turn message");
+        assert!(reqs[0][1].text().contains("deploy succeeded!"), "chat is in the turn message");
         assert_eq!(a.store.lock().unwrap().unread_count(Some(10)).unwrap(), 0, "marked read up front");
     }
 
@@ -1172,7 +1172,7 @@ mod loop_tests {
         }
         a.tick(20, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        let user = reqs[0][1].content.as_deref().unwrap();
+        let user = &reqs[0][1].text();
         assert!(user.contains("\"b\"") && user.contains("\"c\"") && user.contains("channel 20"), "{user}");
         assert!(!user.contains("10"), "{user}");
     }
@@ -1210,7 +1210,7 @@ mod loop_tests {
         }
         a.tick(10, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        let system = reqs[0][0].content.as_deref().unwrap();
+        let system = &reqs[0][0].text();
         let bg = &system[system.find("# Other channels").expect("background section")..];
         assert!(bg.contains("channel 20"), "{bg}");
         assert!(!bg.contains("channel 30"), "channels without messages are left out: {bg}");
@@ -1237,7 +1237,7 @@ mod loop_tests {
         let Some(Call::File { channel, filename, data, .. }) = calls.first() else { panic!("{calls:?}") };
         assert_eq!((*channel, filename.as_str()), (900, "context-10-0.md"));
         let sent = &a.llm.requests.lock().unwrap()[0];
-        assert_eq!(*data, format!("# system\n\n{}\n\n# user\n\n{}\n", sent[0].content.as_deref().unwrap(), sent[1].content.as_deref().unwrap()));
+        assert_eq!(*data, format!("# system\n\n{}\n\n# user\n\n{}\n", sent[0].text(), sent[1].text()));
     }
 
     #[tokio::test]
@@ -1247,7 +1247,7 @@ mod loop_tests {
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "x")).unwrap();
         a.tick(10, Instant::now(), 0).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        assert!(!reqs[0][0].content.as_deref().unwrap().contains("# Other channels"));
+        assert!(!reqs[0][0].text().contains("# Other channels"));
     }
 
     #[tokio::test]
@@ -1303,11 +1303,11 @@ mod reflection_tests {
 
         a.tick(10, Instant::now(), 2000).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        let prompt = reqs[0][1].content.as_deref().unwrap();
+        let prompt = &reqs[0][1].text();
         for needle in ["deploy手順はこちら", "👍", "助かった"] {
             assert!(prompt.contains(needle), "reflection prompt lacks {needle}: {prompt}");
         }
-        assert!(reqs[1][0].content.as_deref().unwrap().contains("コードは短く示す"));
+        assert!(reqs[1][0].text().contains("コードは短く示す"));
     }
 
     #[test]
@@ -1348,7 +1348,7 @@ mod mention_guard_tests {
     fn last_of(a: &Agent<ScriptedLlm, FakeDiscord>, i: usize) -> (String, String) {
         let reqs = a.llm.requests.lock().unwrap();
         let m = reqs[i].last().unwrap();
-        (m.role.clone(), m.content.clone().unwrap_or_default())
+        (m.role.clone(), m.text())
     }
 
     #[tokio::test]
@@ -1664,7 +1664,7 @@ mod schedule_tests {
         let mut a = agent(vec![]);
         a.tick(10, Instant::now(), NOW_MS).await.unwrap();
         let reqs = a.llm.requests.lock().unwrap();
-        let user = reqs[0][1].content.as_deref().unwrap();
+        let user = &reqs[0][1].text();
         assert!(user.contains("Current time: 2026-12-01 (Tue) 14:03 (UTC+09:00)."), "{user}");
     }
 
@@ -1679,7 +1679,7 @@ mod schedule_tests {
         let mut a = agent(vec![]);
         let d = due(&a, NOW_MS - 3 * 3_600_000, "none");
         a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
-        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].text();
         for needle in ["#1 set by alice <@7>", "due 2026-12-01 (Tue) 11:03", "late by 180 min", "今週のまとめを投稿", "send_message"] {
             assert!(user.contains(needle), "{needle}: {user}");
         }
@@ -1687,7 +1687,7 @@ mod schedule_tests {
         let mut a = agent(vec![]);
         let d = due(&a, NOW_MS - 30_000, "none");
         a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
-        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].text();
         assert!(!user.contains("late"), "30 s is on time: {user}");
     }
 
@@ -1702,7 +1702,7 @@ mod schedule_tests {
         let o = a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
         assert_eq!(o.calls.len(), 3);
-        let refusal = a.llm.requests.lock().unwrap()[2].last().unwrap().content.clone().unwrap();
+        let refusal = a.llm.requests.lock().unwrap()[2].last().unwrap().text();
         assert!(refusal.contains(SCHEDULE_REFUSAL), "{refusal}");
 
         // a reaction is not a post; no tool call is refused too
@@ -1728,7 +1728,7 @@ mod schedule_tests {
 
     #[async_trait]
     impl Llm for FailingLlm {
-        async fn chat(&self, _: &[Message], _: &[Value]) -> Result<Message> {
+        async fn chat(&self, _: &[Message], _: &[Value], _: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
             bail!("llm down")
         }
     }
@@ -1926,7 +1926,7 @@ mod memory_tests {
     async fn turn_message_mentions_visible_memories_and_purges_expired() {
         let mut a = agent(vec![]);
         a.tick(10, Instant::now(), NOW_MS).await.unwrap();
-        let user = a.llm.requests.lock().unwrap()[0][1].content.clone().unwrap();
+        let user = a.llm.requests.lock().unwrap()[0][1].text();
         assert!(!user.contains("memories"), "no hint without memories: {user}");
 
         {
@@ -1936,7 +1936,7 @@ mod memory_tests {
             s.add_memory(Some(11), None, "elsewhere", None, "x", 0).unwrap();
         }
         a.tick(10, Instant::now(), NOW_MS).await.unwrap();
-        let user = a.llm.requests.lock().unwrap()[1][1].content.clone().unwrap();
+        let user = a.llm.requests.lock().unwrap()[1][1].text();
         assert!(user.contains("You have 1 memories visible here: call search_memory"), "{user}");
         assert_eq!(a.store.lock().unwrap().scope_memory_count(Some(10), None).unwrap(), 1, "expired row purged");
 
@@ -1946,7 +1946,7 @@ mod memory_tests {
             s.due_schedules(NOW_MS).unwrap()
         };
         a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
-        let user = a.llm.requests.lock().unwrap()[2][1].content.clone().unwrap();
+        let user = a.llm.requests.lock().unwrap()[2][1].text();
         assert!(user.contains("You have 1 memories visible here"), "{user}");
     }
 

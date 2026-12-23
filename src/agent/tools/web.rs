@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{req_str, tool};
 use crate::agent::{truncate, Agent, DiscordOut, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 
 const SEARCH_LIMITED: &str = "search is rate limited (HTTP 429): do not search again this turn; answer with what you have";
 const FETCH_TEXT_CHARS: usize = 4000;

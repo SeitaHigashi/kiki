@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{id, req_id, req_str, tool};
 use crate::agent::{fmt_local, parse_local, truncate, Agent, DiscordOut, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 use crate::store::Memory;
 
 const MAX_MEMORY_CHARS: usize = 500;

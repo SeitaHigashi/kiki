@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{id, opt_id, req_id, tool};
 use crate::agent::{truncate, Agent, DiscordOut, Turn, BACKGROUND_CHARS};
-use crate::llm::Llm;
+use gotoku::Llm;
 use crate::store::{group_bursts, Msg, Store};
 
 const CONTEXT_MESSAGES: usize = 10;

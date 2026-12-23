@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::{Agent, DiscordOut, Embed, Mode, Turn, SYSTEM_NOTICE_COLOR, SYSTEM_NOTICE_HEADER};
-use crate::llm::Llm;
+use gotoku::Llm;
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
