@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{id, opt_id, req_id, req_str, tool};
 use crate::agent::{Agent, DiscordOut, Embed, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 use crate::split::split_message;
 
 const DISCORD_MAX_CHARS: usize = 2000;

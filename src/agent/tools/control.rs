@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{req_str, tool};
 use crate::agent::{Agent, DiscordOut, Mode, Turn};
-use crate::llm::Llm;
+use gotoku::Llm;
 
 /// ignore and sleep; `done` is listed last, after the schedule tools.
 pub(super) fn schemas() -> Vec<Value> {
