@@ -511,10 +511,10 @@ mod tests {
         use crate::agent::Mode;
         let mut a = agent(vec![]);
         let mut t = crate::agent::Turn::new(Mode::Tick, Some(10), std::time::Instant::now(), 1_000_000);
-        let v: Value = serde_json::from_str(&a.dispatch(&mut t, "send_message", r#"{"channel_id":10,"content":"x","attach_path":"a.txt"}"#).await).unwrap();
+        let v: Value = a.dispatch(&mut t, "send_message", r#"{"channel_id":10,"content":"x","attach_path":"a.txt"}"#).await;
         assert!(v["error"].as_str().unwrap().contains("workspace is not enabled"), "{v}");
         let long = json!({"channel_id": 10, "content": "x".repeat(2001), "attach_path": "a.txt"}).to_string();
-        let v: Value = serde_json::from_str(&a.dispatch(&mut t, "send_message", &long).await).unwrap();
+        let v: Value = a.dispatch(&mut t, "send_message", &long).await;
         assert!(v["error"].as_str().unwrap().contains("at most 2000"), "{v}");
         assert!(a.discord.calls.lock().unwrap().is_empty());
     }
@@ -598,7 +598,7 @@ mod tests {
     }
 
     async fn send(a: &mut Agent<crate::agent::fakes::ScriptedLlm, crate::agent::fakes::FakeDiscord>, t: &mut Turn, args: Value) -> Value {
-        serde_json::from_str(&a.dispatch(t, "send_message", &args.to_string()).await).unwrap()
+        a.dispatch(t, "send_message", &args.to_string()).await
     }
 
     #[tokio::test]
