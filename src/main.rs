@@ -45,6 +45,7 @@ fn llm_from_env() -> Result<OpenAiLlm> {
     )?;
     // "none" disables thinking; this model also accepts low | medium | xhigh (not "high").
     llm.reasoning_effort = Some(env_or("LLM_REASONING_EFFORT", "none"));
+    llm.api_key = std::env::var("LLM_API_KEY").ok().filter(|k| !k.is_empty());
     llm.stream = false;
     // "required" forces a tool call every step (no NoToolCall ends); "auto" restores the server default.
     llm.tool_choice = Some(env_or("LLM_TOOL_CHOICE", "required")).filter(|v| v != "auto");

@@ -33,6 +33,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      to the log channel in the same server as the tick's channel; DMs are not logged. Anyone who
      can view a log channel sees search queries, fetched pages and memories, so restrict it.
    - `LLM_BASE_URL`, `LLM_MODEL`: e.g. `chat`, the llama-swap alias.
+   - `LLM_API_KEY` (optional): sent as `Authorization: Bearer`; not needed for local llama-swap.
    - `LLM_REASONING_EFFORT`: `none` (default) | `low` | `medium` | `xhigh`.
    - `LLM_TOOL_CHOICE`: `required` (default; every step must call a tool) | `auto`.
    - `DB_PATH`: the SQLite file, created if missing.
