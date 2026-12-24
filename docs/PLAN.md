@@ -102,7 +102,7 @@ Reuse the pattern from `~/src/shirube/flake.nix` and `~/src/shirube/.envrc` (nix
 - `src/main.rs`: env config, plus wiring for the gateway and the tick/reflection tasks.
 - `src/store.rs`: SQLite schema (`messages`, `reactions`, `bot_messages`, `kv` (`notes`, `next_wake_at`)) and queries.
 - `src/llm.rs`: the `chat(messages, tools)` call (since 2026-12-23 in gotoku).
-- `src/agent.rs`: tool schemas, dispatch, the agent loop, the tick, and reflection.
+- `src/agent.rs`: tool schemas, dispatch, the agent loop (since 2026-12-23 gotoku's), the tick, and reflection.
 - `prompts/system.md`: Muse-style behaviour rules (when to reply versus react versus stay quiet; use code blocks for code; keep it short), plus the persona.
 - `.env.example`: `DISCORD_TOKEN`, `LLM_BASE_URL`, `LLM_MODEL=ternary-bonsai-2.5-27b`, `ALLOWED_CHANNELS`, `DB_PATH`. `.env` goes in `.gitignore`.
 - `CLAUDE.md`: a short project note on the running model, the endpoint, and the measured tool-calling result.
@@ -340,3 +340,10 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - `src/llm.rs` is gone: `Message`, `ToolCall`, the `Llm` trait and `OpenAiLlm` come from [gotoku](https://github.com/SeitaHigashi/gotoku) (git dependency, pinned in `Cargo.lock`). kiki keeps its own loop, tools, store and memory. The rest of the move (loop, web) follows in separate changes.
 - Used without gotoku's `memory` feature: its `rusqlite` version differs from kiki's, and only one crate may link `sqlite3`.
 - Same request as before (`stream = false`, `reasoning_effort`, `tool_choice`). New behaviour of the client: HTTP 408/429/5xx and refused connections are retried up to 3 times, a leading `<think>` block is removed from the text, and the request timeout is 600 s instead of 300 s.
+
+## Revision 2026-12-23: agent loop from gotoku
+
+- `Agent::run_loop` now runs `gotoku::run`. kiki's tools, their schemas and guards, the prompts and the turn state are unchanged: each schema is registered as a gotoku tool that calls `Agent::dispatch`. The mention/research guard for a turn that ends without a tool call is `Hooks::refuse_end`.
+- Settings that differ from gotoku's defaults: `coach` and `require_answer` are off (staying quiet is a valid turn; `Turn::refuse_end` decides when an answer is owed), and results are not clipped (`read_chat` marks messages as read, so a clip would lose them; the tools cap their own output).
+- New behaviour from the loop: broken JSON arguments, near-miss tool names and calls written as text are repaired; arguments are checked against the schema before a tool runs (a missing required one is an error for the model, so `ignore` needs `reason` and `done` needs `idle_thought`); the third identical call in a row is not run.
+- The log channel also shows calls the loop refused. Posts now go out together after each round of calls instead of after each call.

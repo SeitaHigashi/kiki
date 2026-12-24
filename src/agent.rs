@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 
-use gotoku::{Llm, Message, ToolCall};
+use gotoku::{Hooks, Llm, LoopConfig, Message, Outcome, Output, Tool, ToolCall, Toolbox};
 #[cfg(test)]
-use gotoku::{llm::FunctionCall, Delta, Reply};
+use gotoku::{llm::FunctionCall, Delta, EndReason, Reply};
 use crate::store::{Msg, Schedule, Store};
 use crate::timing::RateLimiter;
 
@@ -55,29 +55,13 @@ pub fn fmt_local(ms: i64, offset_h: i32) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EndReason {
-    NoToolCall,
-    Done,
-    MaxSteps,
-}
-
-#[derive(Debug)]
-pub struct Outcome {
-    pub end: EndReason,
-    /// (tool name, raw arguments) in call order.
-    pub calls: Vec<(String, String)>,
-}
-
-impl Outcome {
-    /// `idle_thought` of the last `done`, cleaned up for a Discord status (one line, max 30 chars).
-    pub fn idle_thought(&self) -> Option<String> {
-        let (_, raw) = self.calls.iter().rev().find(|(n, _)| n == "done")?;
-        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-        let line = v["idle_thought"].as_str()?.lines().next()?;
-        let t = line.trim().trim_matches(|c: char| "\"'「」『』（）()".contains(c)).trim();
-        (!t.is_empty()).then(|| t.chars().take(30).collect())
-    }
+/// `idle_thought` of the last `done`, cleaned up for a Discord status (one line, max 30 chars).
+pub fn idle_thought(o: &Outcome) -> Option<String> {
+    let (_, raw) = o.calls.iter().rev().find(|(n, _)| n == "done")?;
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let line = v["idle_thought"].as_str()?.lines().next()?;
+    let t = line.trim().trim_matches(|c: char| "\"'「」『』（）()".contains(c)).trim();
+    (!t.is_empty()).then(|| t.chars().take(30).collect())
 }
 
 /// Title of every code-posted notice embed (also prefixed to the stored text), so nobody takes it for the agent speaking.
@@ -135,8 +119,6 @@ pub struct Turn {
     pub now: Instant,
     pub now_ms: i64,
     pub ended: bool,
-    /// (tool name, raw arguments) in call order, for logs and the dry run.
-    pub calls: Vec<(String, String)>,
     stale_refused: HashSet<u64>,
     /// read_chat returned a message that mentions the bot (DMs count as mentions).
     mentioned: bool,
@@ -157,7 +139,7 @@ pub struct Turn {
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
-        Self { mode, channel, now, now_ms, ended: false, calls: Vec::new(), stale_refused: HashSet::new(),
+        Self { mode, channel, now, now_ms, ended: false, stale_refused: HashSet::new(),
                mentioned: false, request: None, responded: false, sent: false, must_post: false, researched: false, search_limited: false, end_refused: false }
     }
 
@@ -195,8 +177,9 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 pub struct Agent<L, D> {
-    pub llm: L,
-    pub discord: D,
+    /// Shared with the loop, which runs while the tools borrow the agent.
+    pub llm: Arc<L>,
+    pub discord: Arc<D>,
     pub store: Arc<Mutex<Store>>,
     pub allowed: Vec<u64>,
     pub max_steps: usize,
@@ -214,7 +197,7 @@ pub struct Agent<L, D> {
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm, discord, store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), limiter: RateLimiter::default() }
+        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), limiter: RateLimiter::default() }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
@@ -317,38 +300,36 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         self.run_loop(t, system, user).await
     }
 
-    /// LLM <-> tools until the model stops calling tools, calls done/ignore, or max_steps.
-    pub async fn run_loop(&mut self, mut t: Turn, system: String, user: String) -> Result<Outcome> {
+    /// Runs gotoku's loop (LLM <-> tools) until the model stops calling tools, calls done/ignore, or max_steps.
+    pub async fn run_loop(&mut self, t: Turn, system: String, user: String) -> Result<Outcome> {
         let tools = tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref());
-        if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
+        let log = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?)));
+        if let Some((ch, log)) = log {
             let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
             if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{}.md", t.now_ms), &data).await {
                 tracing::warn!(error = %e, "posting initial context failed");
             }
         }
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
-        for _ in 0..self.max_steps {
-            let reply = self.llm.chat(&msgs, &tools, &mut |_| {}).await?.message;
-            let calls: Vec<ToolCall> = reply.tool_calls.clone().unwrap_or_default();
-            msgs.push(reply);
-            if calls.is_empty() {
-                if let Some(why) = t.refuse_end() {
-                    msgs.push(Message::new("user", why));
-                    continue;
-                }
-                return Ok(Outcome { end: EndReason::NoToolCall, calls: t.calls });
-            }
-            for c in &calls {
-                let result = self.dispatch(&mut t, &c.function.name, &c.function.arguments).await;
-                tracing::info!(tool = %c.function.name, args = %c.function.arguments, %result, "tool call");
-                msgs.push(Message::tool_result(&c.id, result));
-            }
-            if t.ended {
-                return Ok(Outcome { end: EndReason::Done, calls: t.calls });
-            }
+        let mut toolbox = Toolbox::new();
+        for schema in tools {
+            toolbox.add(KikiTool(schema));
         }
-        tracing::warn!(max_steps = self.max_steps, "agent loop hit max_steps");
-        Ok(Outcome { end: EndReason::MaxSteps, calls: t.calls })
+        let cfg = LoopConfig {
+            max_steps: self.max_steps,
+            // staying quiet is a valid turn here; Turn::refuse_end decides when an answer is owed
+            coach: false,
+            require_answer: false,
+            // the tools cap their own output, and read_chat marks as read what a clip would hide
+            max_result_chars: 0,
+            ..Default::default()
+        };
+        let llm = Arc::clone(&self.llm);
+        let turn = Arc::new(tokio::sync::Mutex::new(t));
+        let mut watch = Watch { turn: Arc::clone(&turn), discord: Arc::clone(&self.discord), log, pending: Vec::new() };
+        let out = gotoku::run(&*llm, &mut msgs, &toolbox, &mut Ctx { agent: self, turn }, &mut watch, &cfg).await;
+        watch.flush().await;
+        out
     }
 
     /// Pending `sleep` wake times (channel, unix ms) over the allowed channels.
@@ -437,8 +418,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
     }
 
     /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
-    pub async fn dispatch(&mut self, t: &mut Turn, name: &str, raw_args: &str) -> String {
-        t.calls.push((name.to_string(), raw_args.to_string()));
+    pub async fn dispatch(&mut self, t: &mut Turn, name: &str, raw_args: &str) -> Value {
         let mut v = match self.run_tool(t, name, raw_args).await {
             Ok(v) => v,
             Err(e) => json!({"error": e.to_string()}),
@@ -447,15 +427,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if unread > 0 {
             v["new_unread"] = unread.into();
         }
-        let result = v.to_string();
-        if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
-            // not recorded as a bot message: reflection and `context` never see log posts
-            let text = format!("<#{ch}> `{name}` {}\n```json\n{}\n```", truncate(raw_args, 300), truncate(&result, 1500));
-            if let Err(e) = self.discord.send(log, &text, None, None).await {
-                tracing::warn!(error = %e, "posting tool log failed");
-            }
-        }
-        result
+        v
     }
 
     /// Guild of `ch` (of its parent for a kiki thread), written to kv `guild:<ch>` by the gateway handler (None in DMs).
@@ -489,6 +461,68 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             self.run_tool(&mut t, tool, &args.to_string()).await
         };
         r.unwrap_or_else(|e| json!({"error": e.to_string()}))
+    }
+}
+
+/// What the tools of one run work on.
+struct Ctx<'a, L, D> {
+    agent: &'a mut Agent<L, D>,
+    turn: Arc<tokio::sync::Mutex<Turn>>,
+}
+
+/// One of `tool_schemas`, run through [`Agent::dispatch`].
+struct KikiTool(Value);
+
+#[async_trait]
+impl<'a, L: Llm, D: DiscordOut> Tool<Ctx<'a, L, D>> for KikiTool {
+    fn schema(&self) -> Value {
+        self.0.clone()
+    }
+    async fn call(&self, ctx: &mut Ctx<'a, L, D>, args: Value) -> Result<Output> {
+        let mut t = ctx.turn.lock().await;
+        let value = ctx.agent.dispatch(&mut t, self.0["function"]["name"].as_str().unwrap_or_default(), &args.to_string()).await;
+        Ok(Output { end: t.ended, ..value.into() })
+    }
+}
+
+/// Guards the end of a turn and logs every call, also those the loop refuses before they reach a tool.
+struct Watch<D> {
+    turn: Arc<tokio::sync::Mutex<Turn>>,
+    discord: Arc<D>,
+    /// (the turn's channel, the log channel of its server)
+    log: Option<(u64, u64)>,
+    pending: Vec<String>,
+}
+
+impl<D: DiscordOut> Watch<D> {
+    /// Posts are not recorded as bot messages: reflection and `context` never see them.
+    async fn flush(&mut self) {
+        let Some((_, log)) = self.log else { return };
+        for text in self.pending.drain(..) {
+            if let Err(e) = self.discord.send(log, &text, None, None).await {
+                tracing::warn!(error = %e, "posting tool log failed");
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl<D: DiscordOut> Hooks for Watch<D> {
+    fn on_tool_result(&mut self, c: &ToolCall, result: &Value, _images: usize) {
+        let (name, args, result) = (&c.function.name, &c.function.arguments, result.to_string());
+        tracing::info!(tool = %name, %args, %result, "tool call");
+        if let Some((ch, _)) = self.log {
+            self.pending.push(format!("<#{ch}> `{name}` {}\n```json\n{}\n```", truncate(args, 300), truncate(&result, 1500)));
+        }
+    }
+    fn refuse_end(&mut self) -> Option<String> {
+        // no tool is running when the loop asks, so the lock is free
+        self.turn.try_lock().ok()?.refuse_end().map(String::from)
+    }
+    /// Asked before every round: the one async place to post the last round's log.
+    async fn late(&mut self) -> Option<String> {
+        self.flush().await;
+        None
     }
 }
 
@@ -629,7 +663,7 @@ mod dispatch_tests {
     }
 
     async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: &str) -> Value {
-        serde_json::from_str(&a.dispatch(t, name, args).await).expect("tool results are JSON")
+        a.dispatch(t, name, args).await
     }
 
     fn err(v: &Value) -> &str {
@@ -647,32 +681,37 @@ mod dispatch_tests {
 
     #[tokio::test]
     async fn tool_calls_are_logged_to_the_same_servers_log_channel() {
-        let mut a = agent(vec![]);
-        a.log_channels = vec![800, 900];
-        {
-            let s = a.store.lock().unwrap();
-            for (ch, g) in [(10, "1"), (800, "2"), (900, "1")] {
-                s.set_kv(&format!("guild:{ch}"), g).unwrap();
-            }
-        }
-        let mut t = turn(Mode::Tick);
         let long = "x".repeat(5000);
-        run(&mut a, &mut t, "list_schedules", &format!(r#"{{"pad":"{long}"}}"#)).await;
+        let script = || vec![
+            reply(vec![call("list_schedules", json!({"pad": long}))]),
+            reply(vec![call("ignore", json!({}))]), // refused by the loop: no `reason`
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+        ];
+        let mut a = agent(script());
+        a.log_channels = vec![800, 900];
+        for (ch, g) in [(10, "1"), (800, "2"), (900, "1")] {
+            a.store.lock().unwrap().set_kv(&format!("guild:{ch}"), g).unwrap();
+        }
+        a.tick(10, Instant::now(), NOW_MS).await.unwrap();
         let s = sends(&a);
-        assert_eq!(s.len(), 1);
-        let Call::Send { channel, content, embed, .. } = &s[0] else { unreachable!() };
-        assert_eq!((*channel, embed), (900, &None));
-        assert!(content.starts_with("<#10> `list_schedules`"), "{content}");
-        assert!(content.chars().count() < 2000);
+        assert_eq!(s.len(), 3);
+        for (c, start) in s.iter().zip(["<#10> `list_schedules`", "<#10> `ignore` {}\n```json\n{\"error\":\"missing required", "<#10> `done`"]) {
+            let Call::Send { channel, content, embed, .. } = c else { unreachable!() };
+            assert_eq!((*channel, embed), (900, &None));
+            assert!(content.starts_with(start), "{content}");
+            assert!(content.chars().count() < 2000);
+        }
         assert_eq!(a.store.lock().unwrap().recent_bot_messages(5).unwrap().len(), 0, "log posts are not bot messages");
 
         // no log channel in this server, or no server (DM): nothing is posted
-        a.store.lock().unwrap().set_kv("guild:900", "3").unwrap();
-        run(&mut a, &mut t, "list_schedules", "{}").await;
-        a.log_channels = vec![900];
-        a.store.lock().unwrap().set_kv("guild:10", "").unwrap();
-        run(&mut a, &mut t, "list_schedules", "{}").await;
-        assert_eq!(sends(&a).len(), 1);
+        for (key, g) in [("guild:900", "3"), ("guild:10", "")] {
+            let mut b = agent(script());
+            b.store = a.store.clone();
+            b.log_channels = vec![900];
+            b.store.lock().unwrap().set_kv(key, g).unwrap();
+            b.tick(10, Instant::now(), NOW_MS).await.unwrap();
+            assert!(sends(&b).is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1123,7 +1162,7 @@ mod loop_tests {
     async fn chat_in_turn_message_then_react_then_done() {
         let mut a = agent(vec![
             reply(vec![call("add_reaction", json!({"channel_id": "10", "message_id": "1", "emoji": "🎉"}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "deploy succeeded!")).unwrap();
 
@@ -1355,8 +1394,8 @@ mod mention_guard_tests {
     async fn done_after_unanswered_mention_is_refused_once() {
         let mut a = mentioned(vec![
             reply(vec![call("read_chat", json!({}))]),
-            reply(vec![call("done", json!({}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         let o = a.tick(10, Instant::now(), 0).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
@@ -1371,8 +1410,8 @@ mod mention_guard_tests {
         let mut a = agent(vec![
             reply(vec![call("read_chat", json!({}))]),
             reply(vec![call("web_fetch", json!({"url": "not a url"}))]),
-            reply(vec![call("done", json!({}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         a.web = Some(Web::new(None).unwrap());
         a.store.lock().unwrap().insert_message(&msg(1, 7, 0, "調べて")).unwrap();
@@ -1387,7 +1426,7 @@ mod mention_guard_tests {
         a.web = Some(Web::new(Some("k".into())).unwrap());
         let mut t = Turn::new(Mode::Tick, Some(10), Instant::now(), 0);
         t.search_limited = true;
-        let r: Value = serde_json::from_str(&a.dispatch(&mut t, "web_search", r#"{"query":"x"}"#).await).unwrap();
+        let r: Value = a.dispatch(&mut t, "web_search", r#"{"query":"x"}"#).await;
         assert!(r["error"].as_str().unwrap().contains("rate limited"), "{r}");
     }
 
@@ -1426,7 +1465,7 @@ mod mention_guard_tests {
             let mut a = mentioned(vec![
                 reply(vec![call("read_chat", json!({}))]),
                 reply(vec![answer]),
-                reply(vec![call("done", json!({}))]),
+                reply(vec![call("done", json!({"idle_thought": "x"}))]),
             ]);
             let o = a.tick(10, Instant::now(), 0).await.unwrap();
             assert_eq!(o.end, EndReason::Done);
@@ -1463,7 +1502,7 @@ mod schedule_tests {
     }
 
     async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: Value) -> Value {
-        serde_json::from_str(&a.dispatch(t, name, &args.to_string()).await).unwrap()
+        a.dispatch(t, name, &args.to_string()).await
     }
 
     fn err(v: &Value) -> &str {
@@ -1612,7 +1651,7 @@ mod schedule_tests {
         let mut a = agent(vec![
             reply(vec![call("read_chat", json!({}))]),
             reply(vec![call("schedule", json!({"prompt": "x", "in_minutes": 3}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         a.store.lock().unwrap().insert_message(&Msg { mentions_me: true, ..msg(1, 7, NOW_MS / 1000, "<@999> 3分後に教えて") }).unwrap();
         let o = a.tick(10, Instant::now(), NOW_MS).await.unwrap();
@@ -1695,8 +1734,8 @@ mod schedule_tests {
     async fn scheduled_tick_without_post_is_refused_once() {
         let mut a = agent(vec![
             reply(vec![call("read_chat", json!({}))]),
-            reply(vec![call("done", json!({}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         let d = due(&a, NOW_MS, "none");
         let o = a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
@@ -1716,7 +1755,7 @@ mod schedule_tests {
     async fn scheduled_tick_that_posts_ends_normally() {
         let mut a = agent(vec![
             reply(vec![call("send_message", json!({"channel_id": "10", "content": "まとめ"}))]),
-            reply(vec![call("done", json!({}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
         ]);
         let d = due(&a, NOW_MS, "none");
         let o = a.scheduled_tick(10, &d, Instant::now(), NOW_MS).await.unwrap();
@@ -1759,18 +1798,18 @@ mod idle_thought_tests {
     use super::*;
 
     fn out(calls: &[(&str, &str)]) -> Outcome {
-        Outcome { end: EndReason::Done, calls: calls.iter().map(|(n, a)| (n.to_string(), a.to_string())).collect() }
+        Outcome { end: EndReason::Done, calls: calls.iter().map(|(n, a)| (n.to_string(), a.to_string())).collect(), ..Default::default() }
     }
 
     #[test]
     fn takes_last_done_cleaned_and_capped() {
         let o = out(&[("read_chat", "{}"), ("done", r#"{"idle_thought":"「次はどんなテーマだろう？」\n二行目"}"#)]);
-        assert_eq!(o.idle_thought().as_deref(), Some("次はどんなテーマだろう？"));
+        assert_eq!(idle_thought(&o).as_deref(), Some("次はどんなテーマだろう？"));
         let long = "あ".repeat(40);
-        assert_eq!(out(&[("done", &format!(r#"{{"idle_thought":"{long}"}}"#))]).idle_thought().unwrap().chars().count(), 30);
-        assert_eq!(out(&[("done", "{}")]).idle_thought(), None);
-        assert_eq!(out(&[("done", r#"{"idle_thought":"  "}"#)]).idle_thought(), None);
-        assert_eq!(out(&[("ignore", r#"{"reason":"x"}"#)]).idle_thought(), None);
+        assert_eq!(idle_thought(&out(&[("done", &format!(r#"{{"idle_thought":"{long}"}}"#))])).unwrap().chars().count(), 30);
+        assert_eq!(idle_thought(&out(&[("done", "{}")])), None);
+        assert_eq!(idle_thought(&out(&[("done", r#"{"idle_thought":"  "}"#)])), None);
+        assert_eq!(idle_thought(&out(&[("ignore", r#"{"reason":"x"}"#)])), None);
     }
 }
 
@@ -1788,7 +1827,7 @@ mod memory_tests {
     }
 
     async fn run(a: &mut Agent<ScriptedLlm, FakeDiscord>, t: &mut Turn, name: &str, args: Value) -> Value {
-        serde_json::from_str(&a.dispatch(t, name, &args.to_string()).await).unwrap()
+        a.dispatch(t, name, &args.to_string()).await
     }
 
     fn err(v: &Value) -> &str {

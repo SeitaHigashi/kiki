@@ -455,7 +455,7 @@ async fn run_ticks<L: Llm, D: DiscordOut>(
                 match result {
                     Some(Ok(o)) => {
                         tracing::info!(channel = ch, end = ?o.end, calls = o.calls.len(), scheduled = mine.len(), "tick finished");
-                        idle = o.idle_thought().map_or_else(|| "待機中".into(), |t| format!("待機中（{t}）"));
+                        idle = agent::idle_thought(&o).map_or_else(|| "待機中".into(), |t| format!("待機中（{t}）"));
                     }
                     Some(Err(e)) => {
                         tracing::error!(channel = ch, error = %e, "tick failed");
