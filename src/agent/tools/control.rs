@@ -27,7 +27,7 @@ pub(super) fn schemas() -> Vec<Value> {
 
 pub(super) fn done_schema(mode: Mode) -> Value {
     match mode {
-        Mode::Tick => tool(
+        Mode::Tick | Mode::Voice => tool(
             "done",
             "End the turn. If a message mentions you (mentions_me), reply or react to it first.",
             json!({"idle_thought": {"type": "string", "description": "Shown as your Discord status while idle: one short Japanese inner monologue line (max 30 chars) about what you are idly wondering after this turn, e.g. 次はどんなテーマだろう？"}}),

@@ -3,6 +3,7 @@ mod slash;
 mod split;
 mod store;
 mod timing;
+mod voice;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,12 +13,13 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serenity::all::{
-    ChannelId, Client, Context, CreateAttachment, CreateEmbed, CreateMessage, CreatePoll, CreatePollAnswer, CreateThread, EditMessage, EventHandler, GatewayIntents, GetMessages, Http,
+    ChannelId, Client, CommandInteraction, Context, CreateAttachment, CreateEmbed, CreateMessage, CreatePoll, CreatePollAnswer, CreateThread, EditMessage, EventHandler, GatewayIntents, GetMessages, Http,
     Channel, GuildMemberUpdateEvent, Member, Message as DcMessage, MessageId, Reaction, ReactionType, Ready,
-    TypingStartEvent, UserId, ActivityData, ShardMessenger,
+    TypingStartEvent, UserId, ActivityData, ShardMessenger, VoiceState,
     CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction,
 };
 use tokio::sync::Notify;
+use tracing_subscriber::{filter::{LevelFilter, Targets}, layer::SubscriberExt, util::SubscriberInitExt};
 
 use agent::{Agent, DiscordOut, Embed, PollView, Sandbox, SandboxConfig, Web};
 use gotoku::{Llm, OpenAiLlm};
@@ -154,9 +156,23 @@ struct Handler {
     commands: tokio::sync::mpsc::Sender<slash::Request>,
     web_search: bool,
     sandbox: bool,
+    /// voice calls; None unless configured
+    voice: Option<voice::Voice<SerenityOut>>,
 }
 
 impl Handler {
+    /// `/voice join` | `leave`. It does not go through the tick loop: a call must not wait for a running tick.
+    async fn voice_command(&self, voice: &voice::Voice<SerenityOut>, ctx: &Context, cmd: &CommandInteraction) -> Result<String> {
+        if !voice.may_call(cmd.user.id) {
+            return Ok("VOICE_USERS にいる人だけが使えます".into());
+        }
+        if cmd.data.options.first().is_some_and(|o| o.name == "leave") {
+            return Ok(if voice.leave().await { "通話から抜けたよ" } else { "いまは通話に入っていないよ" }.into());
+        }
+        let guild = cmd.guild_id.context("サーバーの中で使ってください")?;
+        voice.join(&ctx.http, guild, cmd.user.id, cmd.channel_id.get()).await
+    }
+
     /// Allowlisted channel, or a thread kiki created in one.
     fn permits(&self, ch: u64) -> bool {
         self.store.lock().unwrap().is_allowed(&self.allowed, ch)
@@ -210,7 +226,11 @@ impl EventHandler for Handler {
         guilds.sort_unstable_by_key(|g| g.1);
         guilds.dedup_by_key(|g| g.1);
         for (_, g) in guilds {
-            if let Err(e) = GuildId::new(g).set_commands(&ctx.http, slash::commands(self.web_search, self.sandbox)).await {
+            let mut commands = slash::commands(self.web_search, self.sandbox);
+            if self.voice.is_some() {
+                commands.push(slash::voice_command());
+            }
+            if let Err(e) = GuildId::new(g).set_commands(&ctx.http, commands).await {
                 tracing::warn!(guild = g, error = %e, "registering slash commands failed");
             }
             match ctx.http.get_member(g.into(), ready.user.id).await {
@@ -263,6 +283,17 @@ impl EventHandler for Handler {
         let say = |text: &str| CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true));
         let r = if !self.permits(cmd.channel_id.get()) {
             cmd.create_response(&ctx.http, say("このチャンネルでは使えません")).await
+        } else if let (Some(voice), "voice") = (&self.voice, cmd.data.name.as_str()) {
+            // joining can take a few seconds; Discord wants an ack within 3 s
+            if let Err(e) = cmd.defer_ephemeral(&ctx.http).await {
+                tracing::warn!(error = %e, "deferring slash command failed");
+                return;
+            }
+            let text = self.voice_command(voice, &ctx, &cmd).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "voice command failed");
+                format!("⚠️ {e}")
+            });
+            cmd.edit_response(&ctx.http, EditInteractionResponse::new().content(text)).await.map(|_| ())
         } else if let Some((tool, args)) = slash::to_tool(&cmd.data.name, &cmd.data.options()) {
             // a tick may hold the agent for several seconds; Discord wants an ack within 3 s
             if let Err(e) = cmd.defer_ephemeral(&ctx.http).await {
@@ -282,6 +313,12 @@ impl EventHandler for Handler {
         };
         if let Err(e) = r {
             tracing::warn!(error = %e, "slash command response failed");
+        }
+    }
+
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+        if let Some(voice) = &self.voice {
+            voice.on_voice_state(&ctx.http, &new).await;
         }
     }
 
@@ -520,13 +557,28 @@ async fn run_bot() -> Result<()> {
     let notify = Arc::new(Notify::new());
     let shard = Arc::new(Mutex::new(None));
     let web = web_from_env()?;
-    let sandbox = sandbox_from_env(None).await;
+    let sandbox = sandbox_from_env(None).await.map(Arc::new);
+    let tz_offset_h = tz_offset_from_env()?;
+    let voice = match voice::from_env() {
+        Some((settings, llm)) => {
+            let out = SerenityOut { http: Arc::new(Http::new(&token)) };
+            let mut agent = Agent::new(llm, out, Arc::clone(&store), allowed.clone()); // each agent owns its list
+            agent.tz_offset_h = tz_offset_h;
+            agent.web = Some(web_from_env()?);
+            agent.sandbox = sandbox.as_ref().map(Arc::clone);
+            agent.log_channels.extend(&log_channels);
+            Some(voice::Voice::new(settings, agent, Arc::clone(&notify)))
+        }
+        None => None,
+    };
+    let songbird = voice.as_ref().map(|v| Arc::clone(&v.songbird));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
 
     let handler = Handler {
         commands: cmd_tx,
         web_search: web.brave_key.is_some(),
         sandbox: sandbox.is_some(),
+        voice,
         store: store.clone(),
         debouncer: debouncer.clone(),
         notify: notify.clone(),
@@ -536,15 +588,22 @@ async fn run_bot() -> Result<()> {
         channel_guilds: Mutex::default(),
         shard: shard.clone(),
     };
-    let intents = GatewayIntents::GUILD_MESSAGES
+    let mut intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::GUILD_MESSAGE_TYPING;
-    let mut client = Client::builder(&token, intents).event_handler(handler).await?;
+    if songbird.is_some() {
+        intents |= GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    }
+    let mut builder = Client::builder(&token, intents).event_handler(handler);
+    if let Some(songbird) = songbird {
+        builder = songbird::serenity::register_with(builder, songbird);
+    }
+    let mut client = builder.await?;
     let out = SerenityOut { http: client.http.clone() };
     let mut agent = Agent::new(llm_from_env()?, out, store, allowed);
-    agent.tz_offset_h = tz_offset_from_env()?;
+    agent.tz_offset_h = tz_offset_h;
     agent.web = Some(web);
     agent.sandbox = sandbox;
     agent.log_channels = log_channels;
@@ -771,7 +830,7 @@ async fn dry_run(path: &str) -> Result<()> {
         }
         None => None,
     };
-    agent.sandbox = sandbox_from_env(ws.clone()).await;
+    agent.sandbox = sandbox_from_env(ws.clone()).await.map(Arc::new);
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
@@ -786,7 +845,9 @@ async fn dry_run(path: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    // songbird 0.6.1 can only decrypt sender and receiver reports and warns about every other RTCP packet
+    let levels = Targets::new().with_default(LevelFilter::INFO).with_target("songbird::driver::tasks::udp_rx", LevelFilter::ERROR);
+    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr)).with(levels).init();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--dry-run") => dry_run(args.get(2).context("usage: kiki --dry-run <fixture.json>")?).await,

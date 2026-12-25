@@ -73,6 +73,13 @@ pub fn commands(web_search: bool, sandbox: bool) -> Vec<CreateCommand> {
     v
 }
 
+/// Registered next to `commands` when voice is configured. Runs no tool: `main` hands it to `voice`.
+pub fn voice_command() -> CreateCommand {
+    CreateCommand::new("voice").description("talk with kiki in a voice channel")
+        .add_option(sub("join", "call kiki into the voice channel you are in"))
+        .add_option(sub("leave", "end the call"))
+}
+
 /// Maps a command to its tool and the tool's JSON arguments (option names equal argument names).
 pub fn to_tool(command: &str, options: &[ResolvedOption]) -> Option<(&'static str, Value)> {
     let (sub, opts) = match options.first() {

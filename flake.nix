@@ -38,11 +38,14 @@
           src = ./.;
           # cargoHash (fetchCargoVendor) instead of cargoLock.lockFile: importCargoLock
           # fetches crates one by one and has hit sporadic crates.io 403s (see shirube).
-          cargoHash = "sha256-61/Y4+zPKuVSGz/mvKUSYCfqbSBVhaFVyyXOr1lMuMA=";
+          cargoHash = "sha256-dksD7PLS9JLVxwVhVdfG0rzSHcs9pV9qzq6wtdLCnV0=";
           doCheck = true;
           # nixpkgs' cargoSetupHook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
           # rusqlite's `bundled` feature and links a system libsqlite3 we don't provide.
           dontCargoUseSystemLibs = true;
+          # voice calls: the opus crate links the system libopus it finds with pkg-config
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.libopus ];
           meta.mainProgram = "kiki";
           # Baked in via option_env!; the store paths stay in the runtime closure.
         } // sandboxEnv);
@@ -56,6 +59,8 @@
             pkgs.cargo-watch # TDD loop: cargo watch -x test
             pkgs.cargo-nextest
             pkgs.sqlite # inspect the agent DB by hand
+            pkgs.pkg-config
+            pkgs.libopus
           ];
         });
       });

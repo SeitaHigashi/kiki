@@ -16,7 +16,13 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
 - Package builds with nixpkgs' rustc (1.99 as of 2026-11-30); the dev shell uses
   rust-overlay stable (1.100). Don't rely on features newer than nixpkgs' rustc.
 
+- `gotoku` is pinned by `rev` in `Cargo.toml`; changing it changes `Cargo.lock`, so `cargoHash` too.
+- Voice (`songbird`) needs libopus and pkg-config, in the package and in the dev shell.
+
 ## Code layout
+- `src/voice.rs`, `src/voice/audio.rs`: voice calls (Discord and audio only). An answer is `Agent::voice_turn`,
+  a turn with `Mode::Voice` and `prompts/voice.md`; joining words to a running turn, cutting sentences and
+  the speech API client are gotoku's `voice` and `speech`.
 - Tools: one group per file in `src/agent/tools/` (`read`, `write`, `schedule`, `control`),
   schema + handler together. The order the LLM sees is set in `tools/mod.rs::tool_schemas`.
 
