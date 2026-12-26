@@ -569,6 +569,7 @@ async fn run_bot() -> Result<()> {
             let out = SerenityOut { http: Arc::new(Http::new(&token)) };
             let mut agent = Agent::new(llm, out, Arc::clone(&store), allowed.clone()); // each agent owns its list
             agent.tz_offset_h = tz_offset_h;
+            agent.code_mode = code_mode_from_env();
             agent.web = Some(web_from_env()?);
             agent.sandbox = sandbox.as_ref().map(Arc::clone);
             agent.log_channels.extend(&log_channels);
