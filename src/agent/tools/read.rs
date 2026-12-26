@@ -43,6 +43,39 @@ fn blocks_json(s: &Store, msgs: Vec<Msg>) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
+/// What `read_chat` returns: the unread messages of `cur`, which it marks read, with context and reactions.
+pub fn take_unread(s: &Store, t: &mut Turn, cur: u64, limit: usize) -> rusqlite::Result<Value> {
+    let mut context = Vec::new();
+    for m in s.context(cur, CONTEXT_MESSAGES, t.now_ms - CONTEXT_MAX_AGE_MS)? {
+        let mut v = msg_json(&m, &s.reactions(m.id)?);
+        v["author"] = m.author.into();
+        context.push(v);
+    }
+    let msgs = s.unread(Some(cur), limit)?;
+    t.mentioned |= msgs.iter().any(|m| m.mentions_me);
+    if let Some(m) = msgs.last() {
+        t.request = Some(m.clone());
+    }
+    s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
+    let reactions: Vec<Value> = s
+        .take_pending_reactions(cur)?
+        .into_iter()
+        .map(|r| {
+            json!({"user": r.user, "emoji": r.emoji, "message_id": r.message_id.to_string(),
+                   "your_message": truncate(&r.content, BACKGROUND_CHARS)})
+        })
+        .collect();
+    t.stale_refused.clear();
+    let mut v = json!({"blocks": blocks_json(s, msgs)?});
+    if !context.is_empty() {
+        v["context"] = context.into();
+    }
+    if !reactions.is_empty() {
+        v["reactions_to_you"] = reactions.into();
+    }
+    Ok(v)
+}
+
 pub(super) fn schemas() -> Vec<Value> {
     vec![
         tool(
@@ -85,38 +118,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             bail!("read_chat only reads the current channel {cur}; use read_channel to look at channel {ch}");
         }
         let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-        let (context, blocks, reactions) = self.db(|s| {
-            let mut context = Vec::new();
-            for m in s.context(cur, CONTEXT_MESSAGES, t.now_ms - CONTEXT_MAX_AGE_MS)? {
-                let mut v = msg_json(&m, &s.reactions(m.id)?);
-                v["author"] = m.author.into();
-                context.push(v);
-            }
-            let msgs = s.unread(Some(cur), limit)?;
-            t.mentioned |= msgs.iter().any(|m| m.mentions_me);
-            if let Some(m) = msgs.last() {
-                t.request = Some(m.clone());
-            }
-            s.mark_read(&msgs.iter().map(|m| m.id).collect::<Vec<_>>())?;
-            let reactions: Vec<Value> = s
-                .take_pending_reactions(cur)?
-                .into_iter()
-                .map(|r| {
-                    json!({"user": r.user, "emoji": r.emoji, "message_id": r.message_id.to_string(),
-                           "your_message": truncate(&r.content, BACKGROUND_CHARS)})
-                })
-                .collect();
-            Ok((context, blocks_json(s, msgs)?, reactions))
-        })?;
-        t.stale_refused.clear();
-        let mut v = json!({"blocks": blocks});
-        if !context.is_empty() {
-            v["context"] = context.into();
-        }
-        if !reactions.is_empty() {
-            v["reactions_to_you"] = reactions.into();
-        }
-        Ok(v)
+        self.db(|s| take_unread(s, t, cur, limit))
     }
 
     pub(super) async fn read_channel(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {

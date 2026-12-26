@@ -59,6 +59,11 @@ fn web_from_env() -> Result<Web> {
     Web::new(std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.is_empty()))
 }
 
+/// CODE_MODE=1: ticks call tools from JavaScript (run_code).
+fn code_mode_from_env() -> bool {
+    env_or("CODE_MODE", "0") == "1"
+}
+
 /// Off unless SANDBOX_ENABLE=1 (or a dry-run fixture brings its own `workspace`).
 /// Fails closed: if bwrap, systemd-run, the tool closure or a probe run is missing/failing,
 /// the tools stay hidden.
@@ -606,6 +611,7 @@ async fn run_bot() -> Result<()> {
     agent.tz_offset_h = tz_offset_h;
     agent.web = Some(web);
     agent.sandbox = sandbox;
+    agent.code_mode = code_mode_from_env();
     agent.log_channels = log_channels;
     tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx));
     client.start().await?;
@@ -831,6 +837,7 @@ async fn dry_run(path: &str) -> Result<()> {
         None => None,
     };
     agent.sandbox = sandbox_from_env(ws.clone()).await.map(Arc::new);
+    agent.code_mode = code_mode_from_env();
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());

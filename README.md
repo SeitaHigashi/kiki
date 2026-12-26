@@ -41,6 +41,9 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
+   - `CODE_MODE` (optional, default `0`): `1` turns on code mode. The model calls `send_message`,
+     `add_reaction` and the other tools as functions from a `run_code` JavaScript program (embedded
+     QuickJS); only `ignore` and `done` stay direct. Voice calls are not affected.
    - `SANDBOX_ENABLE` (optional, default `0`): `1` gives the bot a sandboxed workspace
      (`list_files`, `read_file`, `write_file`, `run_command`); see "Workspace" below.
      `SANDBOX_DIR` overrides its folder (default `~/.local/state/kiki/workspace`).

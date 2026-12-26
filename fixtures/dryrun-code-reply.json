@@ -1,0 +1,7 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "at_s": 0, "mentions_me": true,
+     "content": "Pythonでファイルを1行ずつ読んで、\"ERROR\" を含む行だけ `errors.log` に書き出すスクリプトを書いて。コメントも付けて。"}
+  ]
+}
