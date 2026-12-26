@@ -25,7 +25,6 @@ use audio::{Arriving, Speaker, Utterance, RATE};
 
 const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 const TICK: Duration = Duration::from_millis(50);
-const FILLER: &str = "ちょっと調べるね。";
 const FAILED: &str = "ごめん、うまく考えられなかった。もう一回言ってくれる？";
 
 pub struct Settings {
@@ -282,7 +281,7 @@ async fn talk<D: DiscordOut>(
     let (utterances, mut heard) = mpsc::unbounded_channel();
     let (mouth, mut sentences) = mpsc::unbounded_channel::<String>();
     let patience = Patience::new(agent.llm.clone());
-    let voice = gotoku::voice::Voice::new(&patience, FILLER, mouth);
+    let voice = gotoku::voice::Voice::new(&patience, "", mouth); // no filler: waiting is silent
     // when the latest unanswered utterance ended
     let waiting: Mutex<Option<Instant>> = Mutex::new(None);
 
