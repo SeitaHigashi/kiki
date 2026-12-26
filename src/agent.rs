@@ -389,6 +389,8 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         let mut earlier = String::new();
         for m in self.db(|s| s.context(channel, VOICE_CONTEXT, now_ms - CONTEXT_MAX_AGE_MS))? {
             let line = match m.content.strip_prefix(SPOKEN) {
+                // stored before these were dropped: seeing them, the model says them again
+                Some(said) if patience::announced(said).is_some() => continue,
                 Some(said) => format!("{}: {said}\n", m.author),
                 None => format!("（文字）{}: {}\n", m.author, truncate(&m.content, BACKGROUND_CHARS)),
             };
@@ -2396,6 +2398,27 @@ mod voice_tests {
         let requests = a.llm.requests.lock().unwrap();
         assert!(requests[1][1].text().ends_with("alice: 明日の\nalice: 天気は？"), "one sentence again: {}", requests[1][1].text());
         assert_eq!((requests[1].len(), requests[3].len()), (2, 2), "the waiting leaves no trace");
+    }
+
+    #[tokio::test]
+    async fn saying_that_it_waits_is_waiting_and_is_not_read_out() {
+        let mut a = agent(vec![text("続きを待つね。"), text("晴れだよ。"), text("【黙って聞いてる】")]);
+        a.store.lock().unwrap().record_bot_message(spoken_id(NOW_MS), 10, &format!("{SPOKEN}続きを待ちます。"), NOW_MS).unwrap();
+        let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
+        let patience = Patience::new(a.llm.clone());
+        let voice = Voice::new(&patience, "", mouth);
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            voice.hear(said("天気は？"));
+        };
+        let (o, ()) = tokio::join!(a.voice_turn(10, &voice, &patience, vec![said("明日の")], NOW_MS), later);
+        o.unwrap();
+        a.voice_turn(10, &voice, &patience, vec![said("いい感じだね")], NOW_MS).await.unwrap();
+        let spoken: Vec<_> = std::iter::from_fn(|| spoken.try_recv().ok()).collect();
+        assert_eq!(spoken, ["晴れだよ。"]);
+        let requests = a.llm.requests.lock().unwrap();
+        assert!(!requests[0][1].text().contains("続きを待"), "{}", requests[0][1].text());
+        assert!(!requests[2][1].text().contains("続きを待"), "{}", requests[2][1].text());
     }
 
     #[test]

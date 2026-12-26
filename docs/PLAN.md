@@ -402,3 +402,10 @@ gotoku is unchanged. Not tried with a real model or call.
 - Calls that only read now run together. A direct call to a tool that lives in `run_code` is now "unknown tool".
 - Voice: words spoken while the turn only waits for a late result are answered after it.
 - Not tried on a real model or a real call.
+
+## Revision 2026-12-26: announced waiting is not read out
+
+In real calls the model answered half sentences with the text 「続きを待ちます」 instead of calling `wait`
+(once per utterance), and copied it from the history. Such a first sentence is now dropped and counts as
+`wait`; a reply wholly in brackets (【黙って聞いてる】) is dropped as silence; stored ones are left out of
+the context. Matched by wording (`agent/patience.rs::announced`).
