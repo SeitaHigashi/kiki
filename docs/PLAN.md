@@ -418,3 +418,8 @@ Every example used `await`, so one slow call held back the quick ones. The `run_
 prompts now show both forms side by side: return the Promise to only see a result (each arrives when it is ready,
 irori-agent's wording), await it to use it in the code.
 Checked by test with fake tools; not tried on a real model.
+
+## Revision 2026-12-26: waiting is silent
+
+Seita: say nothing while looking something up, unless it looks like minutes. Both code prompts say so, and the
+spoken filler 「ちょっと調べるね。」 is gone. Not tried on a real model or call.
