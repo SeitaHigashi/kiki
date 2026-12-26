@@ -387,3 +387,10 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 A voice turn posted only its tool calls to the log channel, so a plain spoken answer left no trace.
 After each answer it now posts what was heard and what kiki said (< 2000 chars), then the initial
 context file, as ticks do. The process log (stderr) still has no spoken words.
+
+## Revision 2026-12-26: code mode does not wait for slow programs
+
+- kiki has its own `run_code` on `gotoku::later` (moved from irori-agent, shared with it) instead of `LoopConfig::code`. After about 5 s the model gets `{status, id}`, can tell the person, and the result comes as a late result. The turn does not end while something is open.
+- Calls that only read now run together. A direct call to a tool that lives in `run_code` is now "unknown tool".
+- Voice: words spoken while the turn only waits for a late result are answered after it.
+- Not tried on a real model or a real call.

@@ -91,7 +91,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing {key}"))
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub(super) async fn run_tool(&mut self, t: &mut Turn, name: &str, raw: &str) -> Result<Value> {
         if !tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_deref()).iter().any(|s| s["function"]["name"] == name) {
             bail!("unknown tool: {name}");

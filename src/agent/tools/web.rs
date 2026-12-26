@@ -13,10 +13,11 @@ use gotoku::Llm;
 const SEARCH_LIMITED: &str = "search is rate limited (HTTP 429): do not search again this turn; answer with what you have";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Clone)]
 pub struct Web {
     /// For web_search only.
     client: reqwest::Client,
-    fetcher: gotoku::web::Web,
+    fetcher: std::sync::Arc<gotoku::web::Web>,
     pub brave_key: Option<String>,
 }
 
@@ -24,7 +25,7 @@ impl Web {
     pub fn new(brave_key: Option<String>) -> Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder().timeout(TIMEOUT).build()?,
-            fetcher: gotoku::web::Web::new(None, "kiki/0.1")?,
+            fetcher: std::sync::Arc::new(gotoku::web::Web::new(None, "kiki/0.1")?),
             brave_key,
         })
     }
@@ -52,7 +53,7 @@ pub(super) fn schemas(web: Option<&Web>) -> Vec<Value> {
     v
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     fn web(&self) -> Result<&Web> {
         self.web.as_ref().ok_or_else(|| anyhow!("web tools are not configured"))
     }

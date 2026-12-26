@@ -319,7 +319,7 @@ pub(super) fn schemas(sandbox: Option<&Sandbox>) -> Vec<Value> {
     ]
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     fn sandbox(&self) -> Result<&Sandbox> {
         self.sandbox.as_deref().ok_or_else(|| anyhow!("the workspace is not enabled"))
     }
