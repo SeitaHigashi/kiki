@@ -17,6 +17,8 @@ use super::{log_entry, tools, Agent, Ctx, DiscordOut, Turn};
 /// gotoku's wording for calls that run one at a time, and how kiki runs them.
 const SERIAL: &str = "Calls run one at a time, in order. ";
 const BACKGROUND: &str = "Calls that only read run together; calls that change something run one at a time, in order. \
+    Return the Promises in an object instead of awaiting them, `return {a: web_fetch({url: A}), b: web_fetch({url: B})}`, \
+    then a failure or a slow one touches only its own value; await only what the code itself needs. \
     What is not ready after about 5 s comes back as {\"status\", \"id\"} and its result arrives later by itself. ";
 
 /// Calls that only read: they may run next to each other.

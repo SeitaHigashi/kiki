@@ -411,3 +411,9 @@ text side), stays quiet with `ignore` or `wait`, and voice turns send `tool_choi
 `agent/patience.rs` turns `say`'s text into the reply's text once the call is complete (not while it streams:
 Seita chose to try that first and accepts the slower answer), `say` ends the turn without another round, and
 gotoku is unchanged. Not tried in a call.
+
+## Revision 2026-12-26: programs return Promises instead of awaiting
+
+Every example used `await`, so one slow call held back the quick ones. The `run_code` description and both code
+prompts now say to return the Promises in an object (irori-agent's wording): each arrives when it is ready.
+Checked by test with fake tools; not tried on a real model.
