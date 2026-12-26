@@ -359,3 +359,8 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - Ends on `/voice leave`, when the last listed user leaves the channel (asked over REST, no cache), or when the connection is gone (`DriverDisconnect`, also when kiki is moved).
 - `gotoku` is pinned by `rev` and moves from `d3a377b` to the commit with the `voice` feature. All dry-run fixtures sent byte-identical requests to a scripted LLM before and after (2026-12-26).
 - Not done: stopping the answer when someone speaks over it, end of turn by meaning instead of 500 ms, staying quiet when people talk to each other and not to kiki.
+
+## Revision 2026-12-26: web_fetch from gotoku
+
+- `web_fetch` now runs `gotoku::web::Web::fetch` (feature `web`), and the sandbox egress proxy uses gotoku's `is_public_ip`. The schema, the limits (4000 chars, 1 MB, 3 redirects, 15 s), the address check and the User-Agent are unchanged.
+- `web_search` stays in kiki (Brave web search: title, url, description). gotoku's (Brave LLM Context passages) is not used.

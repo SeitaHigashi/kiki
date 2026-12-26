@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use gotoku::web::is_public_ip;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-
-use super::web::is_public_ip;
 
 const HEAD_BYTES: usize = 8192;
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
