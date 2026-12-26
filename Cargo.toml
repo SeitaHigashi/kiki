@@ -7,7 +7,7 @@ edition = "2021"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 # no "memory" feature: its rusqlite clashes with ours (two crates linking sqlite3)
-gotoku = { git = "https://github.com/SeitaHigashi/gotoku", rev = "9884bbca6513de6bdeb92a2b03f23129ae26b707", default-features = false, features = ["voice"] }
+gotoku = { git = "https://github.com/SeitaHigashi/gotoku", rev = "9884bbca6513de6bdeb92a2b03f23129ae26b707", default-features = false, features = ["voice", "web"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 opus2 = "0.4"
