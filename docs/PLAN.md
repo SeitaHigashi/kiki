@@ -376,3 +376,9 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - Writes take no `channel_id` (always the turn's channel).
 - One program may make 3 changes (memory, schedule, poll, thread, edit, delete, write_file), of which 1 deletion. Sends follow the existing 3 per 60 s.
 - Not yet compared on the real LLM. Do that with all fixtures (`dryrun-code-reply` covers a long reply with a code block) with `CODE_MODE` 0 and 1; if broken JavaScript in sends is common, make `send_message` direct again.
+
+## Revision 2026-12-26: voice turns in the log channel
+
+A voice turn posted only its tool calls to the log channel, so a plain spoken answer left no trace.
+After each answer it now posts what was heard and what kiki said (< 2000 chars), then the initial
+context file, as ticks do. The process log (stderr) still has no spoken words.
