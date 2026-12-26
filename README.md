@@ -141,6 +141,8 @@ call at a time).
   When what was said sounds unfinished, the LLM calls `wait` and kiki says nothing until the rest arrives, or
   until nobody has been heard for 2 seconds, and then answers. kiki
   cannot be cut off yet: it finishes the sentences it has begun.
+- **Speaking is a tool:** only the text of `say` is read out, once the call is complete; `ignore` stays quiet.
+  Voice turns send `tool_choice=required` (`LLM_TOOL_CHOICE`, as the written side).
 - **The same kiki:** the call belongs to the text channel where `/voice join` was run. It shares that
   channel's memories, schedules and recent conversation, the learned notes and the tools (web, workspace,
   `schedule`, `send_message` for a URL or code). What is said is stored like messages of that channel, marked

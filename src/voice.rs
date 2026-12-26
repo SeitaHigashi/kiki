@@ -61,6 +61,7 @@ pub fn from_env() -> Option<(Settings, OpenAiLlm)> {
         let mut llm = OpenAiLlm::new(&llm_url, &env_or("VOICE_LLM_MODEL", "meta/muse-ember-1.1"))?;
         llm.reasoning_effort = Some(env_or("VOICE_LLM_REASONING_EFFORT", "minimal"));
         llm.api_key = llm_key;
+        llm.tool_choice = Some(env_or("LLM_TOOL_CHOICE", "required")).filter(|v| v != "auto");
         let settings = Settings {
             users,
             speech,
@@ -460,7 +461,9 @@ mod tests {
             let (kind, reply, saw) = match path.as_str() {
                 "/v1/audio/transcriptions" => ("application/json", r#"{"text":"おはよう"}"#.as_bytes().to_vec(), head.contains("RIFF").to_string()),
                 "/v1/chat/completions" => {
-                    let chunk = serde_json::json!({"choices": [{"delta": {"content": "おはよう！元気？"}, "finish_reason": "stop"}]});
+                    let say = serde_json::json!({"text": "おはよう！元気？"}).to_string();
+                    let call = serde_json::json!([{"index": 0, "id": "c", "function": {"name": "say", "arguments": say}}]);
+                    let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": call}, "finish_reason": "tool_calls"}]});
                     let last = json["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().lines().last().unwrap().to_owned();
                     ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes(), last)
                 }

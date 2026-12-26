@@ -403,9 +403,11 @@ gotoku is unchanged. Not tried with a real model or call.
 - Voice: words spoken while the turn only waits for a late result are answered after it.
 - Not tried on a real model or a real call.
 
-## Revision 2026-12-26: announced waiting is not read out
+## Revision 2026-12-26: speaking is a tool in calls
 
-In real calls the model answered half sentences with the text 「続きを待ちます」 instead of calling `wait`
-(once per utterance), and copied it from the history. Such a first sentence is now dropped and counts as
-`wait`; a reply wholly in brackets (【黙って聞いてる】) is dropped as silence; stored ones are left out of
-the context. Matched by wording (`agent/patience.rs::announced`).
+The voice LLM ran with `tool_choice` auto and its plain text was read out, so it said 「続きを待ちます」
+instead of calling `wait`. As Seita asked, it now speaks only through `say` (like `send_message` in the
+text side), stays quiet with `ignore` or `wait`, and voice turns send `tool_choice=required`.
+`agent/patience.rs` turns `say`'s text into the reply's text once the call is complete (not while it streams:
+Seita chose to try that first and accepts the slower answer), `say` ends the turn without another round, and
+gotoku is unchanged. Not tried in a call.

@@ -1,6 +1,6 @@
-//! Waiting for the rest of a half-said sentence in a call: the LLM calls `wait` instead of answering.
-//! The call is taken out of the reply here, so it never reaches the loop: nothing is run, nothing is said
-//! (not even the filler before a tool), and `voice_turn` does the waiting.
+//! How the model talks in a call: only through `say`; plain text is never read out. `wait` (the sentence is
+//! not over) and `ignore` (no answer needed) keep it quiet. These calls are handled here and never reach the
+//! loop: the words of `say` become the reply's text, so a turn ends with them.
 
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,36 +9,31 @@ use std::sync::{
 
 use anyhow::Result;
 use async_trait::async_trait;
-use gotoku::{Delta, Llm, Message, Reply};
+use gotoku::{text::partial_json_str, Delta, Llm, Message, Reply};
 use serde_json::{json, Value};
 
-pub const WAIT: &str = "wait";
+const SAY: &str = "say";
+const WAIT: &str = "wait";
+const IGNORE: &str = "ignore";
 
-pub fn wait_schema() -> Value {
+fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type": "function", "function": {
-        "name": WAIT,
-        "description": "相手が言いかけで続きがありそうなとき（文の途中で切れている、「えっと」「それで」で終わる）だけ、何も言わずに呼んで続きを待つ。言い切っていれば呼ばずに答える。",
-        "parameters": {"type": "object", "properties": {}},
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required},
     }})
 }
 
-/// A small model sometimes says that it is waiting or keeping quiet instead of doing it.
-#[derive(PartialEq)]
-pub enum Announced {
-    Waiting,
-    Quiet,
-}
-
-pub fn announced(sentence: &str) -> Option<Announced> {
-    let s = sentence.trim().trim_end_matches(['。', '.']);
-    // shortcut: matches the wordings seen in real calls; extend when another one shows up
-    if s.chars().count() <= 20 && s.contains("続きを待") {
-        Some(Announced::Waiting)
-    } else if s.starts_with(['【', '（', '(']) && s.ends_with(['】', '）', ')']) {
-        Some(Announced::Quiet)
-    } else {
-        None
+/// The tools a call adds; `may_wait` is false once it waited in vain.
+pub fn call_schemas(may_wait: bool) -> Vec<Value> {
+    let mut v = vec![
+        schema(SAY, "声で話す。相手に聞こえるのはこの text だけ。", json!({"text": {"type": "string"}}), &["text"]),
+        schema(IGNORE, "何も言わない（相づち、独り言、人どうしの会話など、返事がいらないとき）。", json!({}), &[]),
+    ];
+    if may_wait {
+        v.push(schema(WAIT, "相手が言いかけで続きがありそうなとき（文の途中で切れている、「えっと」「それで」で終わる）に呼んで、黙って続きを待つ。", json!({}), &[]));
     }
+    v
 }
 
 /// The LLM of a call, and what the call knows about people still talking.
@@ -75,51 +70,36 @@ impl Patience {
 #[async_trait]
 impl Llm for Patience {
     async fn chat(&self, messages: &[Message], tools: &[Value], on_delta: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
-        // held back until the first sentence is whole: nothing is read out before that anyway
-        let (mut held, mut first) = (String::new(), None);
-        let mut each = |d: Delta| match d {
-            Delta::Text(t) if first.is_none() => {
-                held.push_str(t);
-                if let Some(end) = held.find(['。', '！', '？', '!', '?', '\n']) {
-                    let end = end + held[end..].chars().next().map_or(0, char::len_utf8);
-                    let a = first.insert(announced(&held[..end]));
-                    if a.is_none() {
-                        on_delta(Delta::Text(&held));
-                    }
-                }
+        let mut each = |d: Delta| {
+            if !matches!(d, Delta::Text(_)) {
+                on_delta(d);
             }
-            Delta::Text(_) if first.as_ref().is_some_and(Option::is_some) => {}
-            d => on_delta(d),
         };
         let mut reply = self.llm.chat(messages, tools, &mut each).await?;
-        let announced = match first {
-            Some(a) => a,
-            None => {
-                let a = announced(&held);
-                if a.is_none() && !held.is_empty() {
-                    on_delta(Delta::Text(&held));
-                }
-                a
-            }
-        };
-        if announced.is_some() {
-            reply.message.content = None; // neither history nor the log gets it, or the model copies it
+        let mut calls = reply.message.tool_calls.take().unwrap_or_default();
+        // read out only once the call is whole, not while its arguments stream (Seita's choice for now)
+        let said: Vec<String> = calls.iter().filter(|c| c.function.name == SAY).filter_map(|c| partial_json_str(&c.function.arguments, "text")).collect();
+        if !said.is_empty() {
+            on_delta(Delta::Text(&said.join("\n")));
         }
-        let spoke = reply.message.text().contains(char::is_alphanumeric);
         // not offered: the loop tells the model it is unknown, and it answers
-        if tools.iter().any(|t| t["function"]["name"] == WAIT) {
-            let said_so = announced == Some(Announced::Waiting);
-            self.asked.store(said_so && reply.message.tool_calls.is_none(), Ordering::Relaxed);
-            if let Some(calls) = &mut reply.message.tool_calls {
-                let n = calls.len();
-                calls.retain(|c| c.function.name != WAIT);
-                // with words or other calls beside it, it is answering after all
-                self.asked.store(calls.is_empty() && (n > 0 || said_so) && !spoke, Ordering::Relaxed);
-                if calls.is_empty() {
-                    reply.message.tool_calls = None;
-                }
+        let may_wait = tools.iter().any(|t| t["function"]["name"] == WAIT);
+        let waits = may_wait && calls.iter().any(|c| c.function.name == WAIT);
+        calls.retain(|c| !matches!(c.function.name.as_str(), SAY | IGNORE) && !(may_wait && c.function.name == WAIT));
+        // with words or other calls beside it, it is answering after all
+        self.asked.store(waits && calls.is_empty() && said.is_empty(), Ordering::Relaxed);
+        let text = reply.message.text();
+        // a tool call written as text stays for the loop to repair
+        if !(calls.is_empty() && text.contains("<tool")) {
+            if said.is_empty() && !text.trim().is_empty() {
+                tracing::warn!(chars = text.chars().count(), "text outside say is not read out");
+            }
+            reply.message.content = None;
+            if !said.is_empty() {
+                reply.message.content = Message::new("assistant", said.join("\n")).content;
             }
         }
+        reply.message.tool_calls = Some(calls).filter(|c| !c.is_empty());
         Ok(reply)
     }
 }
