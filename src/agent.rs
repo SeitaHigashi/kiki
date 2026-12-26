@@ -1,8 +1,9 @@
 //! Tools, dispatch and the per-tick agent loop.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -20,6 +21,8 @@ use crate::store::{spoken_id, Msg, Schedule, Store, SPOKEN};
 use crate::timing::RateLimiter;
 
 mod background;
+mod patience;
+pub use patience::Patience;
 mod tools;
 use tools::{tool_schemas, CONTEXT_MAX_AGE_MS, SANDBOX_PROMPT};
 pub use tools::{Sandbox, SandboxConfig, Web};
@@ -145,6 +148,8 @@ pub struct Turn {
     pub now: Instant,
     pub now_ms: i64,
     pub ended: bool,
+    /// The model may put off this answer with `wait` (calls only).
+    may_wait: bool,
     stale_refused: HashSet<u64>,
     /// read_chat returned a message that mentions the bot (DMs count as mentions).
     mentioned: bool,
@@ -170,7 +175,7 @@ pub struct Turn {
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
-        Self { mode, channel, now, now_ms, ended: false, stale_refused: HashSet::new(),
+        Self { mode, channel, now, now_ms, ended: false, may_wait: false, stale_refused: HashSet::new(),
                mentioned: false, request: None, responded: false, sent: false, must_post: false, researched: false, search_limited: false, end_refused: false, code: false, changes: 0, deletes: 0 }
     }
 
@@ -380,7 +385,7 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     /// One answer in a voice call that was started from `channel`: a turn like any other, on the same store,
     /// memories and tools, with `words` instead of unread messages and the reply going out through `voice`.
     /// What was said is stored as handled messages of `channel`, so later turns, spoken or written, know it.
-    pub async fn voice_turn(&mut self, channel: u64, voice: &Voice<'_, Msg>, mut words: Vec<Msg>, now_ms: i64) -> Result<Outcome> {
+    pub async fn voice_turn(&mut self, channel: u64, voice: &Voice<'_, Msg>, patience: &Patience, mut words: Vec<Msg>, now_ms: i64) -> Result<Outcome> {
         let mut earlier = String::new();
         for m in self.db(|s| s.context(channel, VOICE_CONTEXT, now_ms - CONTEXT_MAX_AGE_MS))? {
             let line = match m.content.strip_prefix(SPOKEN) {
@@ -400,13 +405,16 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         }
         let heard_from = intro.len(); // what was heard is appended to the intro
         let mut msgs = vec![Message::new("system", system), Message::new("user", intro)];
-        let work = background::Work::default();
+        let (mut may_wait, mut request) = (true, None);
+        let work = background::Work { hold: Some(patience.asked()), ..Default::default() };
         let mut out = loop {
             let mut t = Turn::new(Mode::Voice, Some(channel), Instant::now(), now_ms);
+            t.may_wait = may_wait;
             // id 0: there is no message a notice could reply to
-            t.request = words.last().cloned(); // `words` is stored below
+            request = words.last().cloned().or(request); // `words` is stored below
+            t.request = request.clone();
             t.stale_refused.insert(channel); // written messages that arrive meanwhile are for the ticks
-            for m in words {
+            for m in std::mem::take(&mut words) {
                 push_words(&mut msgs, format!("{}: {}", m.author, m.content));
                 self.db(|s| {
                     let m = Msg { id: spoken_id(now_ms), channel_id: channel, content: format!("{SPOKEN}{}", m.content), created_at: now_ms, ..m };
@@ -415,8 +423,14 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
                 })?;
             }
             match self.run_msgs(t, &mut msgs, Some(voice), &work).await {
-                Ok(None) => words = voice.listen().await, // they went on speaking
-                Ok(Some(o)) => break Ok(o),
+                Ok(None) => (may_wait, words) = (true, voice.listen().await), // they went on speaking
+                Ok(Some(o)) if !patience.take_asked() => break Ok(o),
+                // the model thinks the sentence is not over: without that round, the rest joins the words
+                Ok(Some(_)) => {
+                    msgs.pop();
+                    words = rest_of_sentence(voice, patience).await;
+                    may_wait = !words.is_empty(); // nothing came: answer what there is
+                }
                 Err(e) => break Err(e),
             }
         };
@@ -494,6 +508,9 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         }
         for schema in schemas {
             toolbox.add(KikiTool(schema, work.table.clone()));
+        }
+        if t.may_wait {
+            toolbox.add(KikiTool(patience::wait_schema(), work.table.clone()));
         }
         let cfg = LoopConfig {
             max_steps: self.max_steps,
@@ -668,6 +685,22 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     }
 }
 
+/// How long a call waits for the rest of a sentence once nobody is heard.
+const WAIT_FOR_REST: Duration = Duration::from_secs(2);
+
+/// What is said next, or nothing when no more is coming.
+async fn rest_of_sentence(voice: &Voice<'_, Msg>, patience: &Patience) -> Vec<Msg> {
+    // bounded, so steady noise cannot hold the answer for ever
+    for _ in 0..15 {
+        match tokio::time::timeout(WAIT_FOR_REST, voice.listen()).await {
+            Ok(words) => return words,
+            Err(_) if patience.more_coming() => {}
+            Err(_) => break,
+        }
+    }
+    Vec::new()
+}
+
 /// What the tools of one run work on.
 struct Ctx<'a, L, D> {
     agent: &'a mut Agent<L, D>,
@@ -774,6 +807,10 @@ impl<D: DiscordOut> Hooks for Watch<D> {
     }
     /// The turn goes on until everything still running has its result, so the model can report it.
     async fn late_at_end(&mut self) -> Option<String> {
+        // the round only asked for the rest of a sentence: that comes first, the result after it
+        if self.work.hold.as_ref().is_some_and(|h| h.load(Ordering::Relaxed)) {
+            return None;
+        }
         self.work.table.wait(true).await;
         if self.work.table.late_counts().0 == 0 {
             return None;
@@ -2288,9 +2325,10 @@ mod voice_tests {
 
         let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
         let llm = Arc::clone(&a.llm);
-        let voice = Voice::new(&*llm, "", mouth);
+        let patience = Patience::new(llm);
+        let voice = Voice::new(&patience, "", mouth);
         voice.hear(said("10分後に教えて")); // before the answer began
-        let o = a.voice_turn(10, &voice, vec![said("牛乳を買いたい")], NOW_MS).await.unwrap();
+        let o = a.voice_turn(10, &voice, &patience, vec![said("牛乳を買いたい")], NOW_MS).await.unwrap();
         assert_eq!(o.calls.len(), 1, "{:?}", o.calls);
         assert_eq!((spoken.try_recv().unwrap(), spoken.try_recv().unwrap()), ("わかった。".into(), "10分後に言うね。".into()));
 
@@ -2327,13 +2365,37 @@ mod voice_tests {
         a.store.lock().unwrap().insert_message(&msg(2, 7, 0, "あとで読んで")).unwrap();
         let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
         let llm = Arc::clone(&a.llm);
-        let voice = Voice::new(&*llm, "", mouth);
-        a.voice_turn(10, &voice, vec![said("資料ちょうだい")], NOW_MS).await.unwrap();
+        let patience = Patience::new(llm);
+        let voice = Voice::new(&patience, "", mouth);
+        a.voice_turn(10, &voice, &patience, vec![said("資料ちょうだい")], NOW_MS).await.unwrap();
         assert_eq!(spoken.try_recv().unwrap(), "まとめたよ。");
         let first = a.llm.requests.lock().unwrap()[0].clone();
         assert!(first[0].text().contains("run_code") && !first.iter().any(|m| m.text().contains("あとで読んで")));
         assert!(matches!(&a.discord.calls.lock().unwrap()[..], [Call::Send { channel: 10, .. }]));
         assert_eq!(a.store.lock().unwrap().unread_count(Some(10)).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_half_said_sentence_waits_for_the_rest() {
+        let wait = || reply(vec![call("wait", json!({}))]);
+        let mut a = agent(vec![wait(), text("晴れだよ。"), wait(), text("何の話？")]);
+        a.code_mode = true;
+        let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
+        let patience = Patience::new(a.llm.clone());
+        let voice = Voice::new(&patience, "ちょっと調べるね。", mouth);
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            voice.hear(said("天気は？"));
+        };
+        let (o, ()) = tokio::join!(a.voice_turn(10, &voice, &patience, vec![said("明日の")], NOW_MS), later);
+        o.unwrap();
+        // nothing follows: it answers what it has, and cannot wait again
+        a.voice_turn(10, &voice, &patience, vec![said("それで")], NOW_MS).await.unwrap();
+        let spoken: Vec<_> = std::iter::from_fn(|| spoken.try_recv().ok()).collect();
+        assert_eq!(spoken, ["晴れだよ。", "何の話？"], "no filler for a wait");
+        let requests = a.llm.requests.lock().unwrap();
+        assert!(requests[1][1].text().ends_with("alice: 明日の\nalice: 天気は？"), "one sentence again: {}", requests[1][1].text());
+        assert_eq!((requests[1].len(), requests[3].len()), (2, 2), "the waiting leaves no trace");
     }
 
     #[test]
@@ -2388,6 +2450,19 @@ mod code_mode_tests {
         assert!(seen[status + 1..].iter().any(|m| m.contains("found it")), "{seen:?}");
         assert_eq!(a.discord.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Send { channel: 10, .. })).count(), 1);
         assert_eq!(work.calls.lock().unwrap()[0].0, "send_message");
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_rest_of_a_sentence_does_not_wait_for_open_work() {
+        let a = agent(vec![]);
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let work = background::Work { hold: Some(hold), ..Default::default() };
+        let key = work.table.add(None, "run_code", json!({}), gotoku::later::Phase::Running);
+        work.table.detach(key, None, true);
+        let turn = Arc::new(tokio::sync::Mutex::new(Turn::new(Mode::Voice, Some(10), Instant::now(), 0)));
+        let mut watch = Watch { turn, discord: Arc::clone(&a.discord), store: Arc::clone(&a.store), log: None, work };
+        let r = tokio::time::timeout(std::time::Duration::from_millis(100), watch.late_at_end()).await;
+        assert_eq!(r.expect("returns at once"), None);
     }
 
     #[tokio::test]

@@ -85,6 +85,11 @@ impl Speaker {
         loud
     }
 
+    /// In the middle of an utterance.
+    pub fn talking(&self) -> bool {
+        self.last_loud.is_some()
+    }
+
     /// The utterance, once the speaker has been quiet long enough. Discord sends nothing while a user is
     /// silent, so this must be asked on a timer and not only when a packet comes.
     pub fn finished(&mut self, now: Instant) -> Option<Utterance> {

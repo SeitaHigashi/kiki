@@ -388,6 +388,14 @@ A voice turn posted only its tool calls to the log channel, so a plain spoken an
 After each answer it now posts what was heard and what kiki said (< 2000 chars), then the initial
 context file, as ticks do. The process log (stderr) still has no spoken words.
 
+## Revision 2026-12-26: waiting for the rest of a half-said sentence
+
+Speech input can cut one sentence in two (500 ms of quiet ends an utterance). Voice turns now offer the LLM a
+`wait` tool: kiki stays silent and the rest joins the same user message; after 2 s with nobody heard (and
+nothing being transcribed) it answers what it has, without `wait`. Finished sentences take no extra time.
+The call is removed from the reply in `agent/patience.rs`, so it says no filler and leaves no history, and
+gotoku is unchanged. Not tried with a real model or call.
+
 ## Revision 2026-12-26: code mode does not wait for slow programs
 
 - kiki has its own `run_code` on `gotoku::later` (moved from irori-agent, shared with it) instead of `LoopConfig::code`. After about 5 s the model gets `{status, id}`, can tell the person, and the result comes as a late result. The turn does not end while something is open.

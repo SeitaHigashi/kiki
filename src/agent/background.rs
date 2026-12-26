@@ -2,6 +2,7 @@
 //! program that takes long answers with a status and goes on by itself ([`gotoku::later`]); its result
 //! reaches the model as a late result.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Result};
@@ -32,6 +33,8 @@ fn slow(name: &str) -> bool {
 #[derive(Clone)]
 pub(super) struct Work {
     pub table: Table,
+    /// In a call: set while the model waits for the rest of a sentence.
+    pub hold: Option<Arc<AtomicBool>>,
     /// Log-channel posts of the calls inside programs, not sent yet.
     pub log: Arc<Mutex<Vec<String>>>,
     /// (tool name, arguments) of those calls.
@@ -40,7 +43,7 @@ pub(super) struct Work {
 
 impl Default for Work {
     fn default() -> Self {
-        Self { table: Table::new(Arc::new(later::NoObserver)), log: Arc::default(), calls: Arc::default() }
+        Self { table: Table::new(Arc::new(later::NoObserver)), hold: None, log: Arc::default(), calls: Arc::default() }
     }
 }
 
