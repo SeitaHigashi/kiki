@@ -11,7 +11,7 @@ mod write;
 
 pub use sandbox::{Sandbox, SandboxConfig, PROMPT as SANDBOX_PROMPT};
 pub use web::Web;
-pub use read::CONTEXT_MAX_AGE_MS;
+pub use read::{take_unread, CONTEXT_MAX_AGE_MS};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -46,6 +46,29 @@ pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) ->
             v
         }
         Mode::Reflection => vec![control::update_notes_schema(), control::done_schema(mode)],
+    }
+}
+
+/// Tools that write to the turn's channel only.
+pub fn writes_to_channel(name: &str) -> bool {
+    matches!(name, "send_message" | "add_reaction" | "create_poll" | "create_thread" | "edit_message" | "delete_message")
+}
+
+/// Code mode: no `read_chat` (new messages are handed over by themselves), and no `channel_id` to
+/// pass on writes (a JavaScript number would lose the last digits of a Discord id).
+pub fn for_code_mode(schemas: &mut Vec<Value>) {
+    schemas.retain(|s| s["function"]["name"] != "read_chat");
+    for s in schemas {
+        if !writes_to_channel(s["function"]["name"].as_str().unwrap_or_default()) {
+            continue;
+        }
+        let params = &mut s["function"]["parameters"];
+        if let Some(p) = params["properties"].as_object_mut() {
+            p.remove("channel_id");
+        }
+        if let Some(r) = params["required"].as_array_mut() {
+            r.retain(|k| k != "channel_id");
+        }
     }
 }
 

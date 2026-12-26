@@ -96,9 +96,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if has_attach_path(args) && (embed.is_some() || content.chars().count() > DISCORD_MAX_CHARS) {
             bail!("with attach_path, content must be at most {DISCORD_MAX_CHARS} characters and no embed");
         }
-        if self.db(|s| s.unread_count(Some(ch)))? > 0 && t.stale_refused.insert(ch) {
-            bail!("stale: new messages arrived, call read_chat first");
-        }
+        self.check_stale(t, ch)?;
         let attach = self.read_attachment(args).await?;
         let mut chunks = if attach.is_some() { vec![content.to_string()] } else { split_message(content, DISCORD_MAX_CHARS) };
         if chunks.is_empty() {
@@ -161,9 +159,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         }
         let hours = args.get("hours").and_then(Value::as_u64).filter(|h| (1..=768).contains(h)).ok_or_else(|| anyhow!("hours must be an integer from 1 to 768"))? as u16;
         let multi = args.get("multi").and_then(Value::as_bool).unwrap_or(false);
-        if self.db(|s| s.unread_count(Some(ch)))? > 0 && t.stale_refused.insert(ch) {
-            bail!("stale: new messages arrived, call read_chat first");
-        }
+        self.check_stale(t, ch)?;
         if !self.limiter.try_acquire(ch, t.now) {
             return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s"}));
         }
@@ -189,9 +185,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if content.trim().is_empty() {
             bail!("content is empty");
         }
-        if self.db(|s| s.unread_count(Some(ch)))? > 0 && t.stale_refused.insert(ch) {
-            bail!("stale: new messages arrived, call read_chat first");
-        }
+        self.check_stale(t, ch)?;
         if !self.limiter.try_acquire(ch, t.now) {
             return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s"}));
         }

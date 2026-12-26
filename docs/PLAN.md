@@ -364,3 +364,11 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 
 - `web_fetch` now runs `gotoku::web::Web::fetch` (feature `web`), and the sandbox egress proxy uses gotoku's `is_public_ip`. The schema, the limits (4000 chars, 1 MB, 3 redirects, 15 s), the address check and the User-Agent are unchanged.
 - `web_search` stays in kiki (Brave web search: title, url, description). gotoku's (Brave LLM Context passages) is not used.
+
+## Revision 2026-12-26: code mode (off by default)
+
+- `CODE_MODE=1`: ticks and scheduled ticks use gotoku's code mode (`LoopConfig::code`). Direct tools: `run_code`, `ignore`, `done`. Everything else is a function inside `run_code`. Voice and reflection are unchanged.
+- `read_chat` is not offered: messages that arrive during a turn are handed to the model before its next round (`Watch::late`). A post made while some are unseen is refused until they were handed over.
+- Writes take no `channel_id` (always the turn's channel).
+- One program may make 3 changes (memory, schedule, poll, thread, edit, delete, write_file), of which 1 deletion. Sends follow the existing 3 per 60 s.
+- Not yet compared on the real LLM. Do that with all fixtures (`dryrun-code-reply` covers a long reply with a code block) with `CODE_MODE` 0 and 1; if broken JavaScript in sends is common, make `send_message` direct again.
