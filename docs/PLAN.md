@@ -364,3 +364,7 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 
 - `web_fetch` now runs `gotoku::web::Web::fetch` (feature `web`), and the sandbox egress proxy uses gotoku's `is_public_ip`. The schema, the limits (4000 chars, 1 MB, 3 redirects, 15 s), the address check and the User-Agent are unchanged.
 - `web_search` stays in kiki (Brave web search: title, url, description). gotoku's (Brave LLM Context passages) is not used.
+
+## Revision 2026-12-26: shorter voice answers
+
+- `prompts/voice.md` only: one sentence by default (two at most), no preamble or follow-up offers, silence for backchannels and talk that needs no answer. Content over two sentences goes into a file (`write_file`, then `send_message` with `attach_path`); without the workspace, into a message. Not measured on the voice LLM.
