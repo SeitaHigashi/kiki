@@ -38,14 +38,14 @@ pub(super) fn schemas() -> Vec<Value> {
         tool(
             "save_memory",
             "Remember a durable fact (a person's name or role, a preference, a decision, a deadline) so that later turns \
-             can find it with search_memory. Without an expiry it is kept until deleted; give `expires_in_days` or \
+             can find it with search_memory (optional `expires_at`: local time \"YYYY-MM-DD HH:MM\"). Without an expiry it is kept until deleted; give `expires_in_days` or \
              `expires_at` for short-lived facts. Never store secrets, tokens or passwords, or small talk. A confirmation with the id is posted automatically: do not repeat it.",
             save,
             &["content"],
         ),
         tool(
             "update_memory",
-            "Edit a memory in place (keeps its id), e.g. to correct it or change its expiry. A confirmation is posted automatically.",
+            "Edit a memory in place (keeps its id; `expires_at` is local \"YYYY-MM-DD HH:MM\"), e.g. to correct it or change its expiry. A confirmation is posted automatically.",
             upd,
             &["id"],
         ),

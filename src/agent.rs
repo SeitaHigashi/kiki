@@ -2316,6 +2316,17 @@ mod code_mode_tests {
     }
 
     #[test]
+    fn signatures_say_what_is_returned_and_the_date_format() {
+        // the listing keeps only the first sentence of a description
+        let web = crate::agent::tools::Web::new(Some("k".into())).unwrap();
+        let defs: Vec<Value> = tool_schemas(Mode::Tick, Some(&web), None).iter().map(gotoku::code::def).collect();
+        let listing = gotoku::code::listing(&defs, 100_000).0;
+        let line = |n: &str| listing.lines().find(|l| l.starts_with(&format!("{n}("))).unwrap();
+        assert!(line("web_fetch").contains("{url, text}") && line("web_search").contains("{results:"), "{listing}");
+        assert!(["schedule", "save_memory", "update_memory"].iter().all(|n| line(n).contains("YYYY-MM-DD HH:MM")), "{listing}");
+    }
+
+    #[test]
     fn code_mode_drops_read_chat_and_write_channel_ids() {
         let mut s = tool_schemas(Mode::Tick, None, None);
         tools::for_code_mode(&mut s);
