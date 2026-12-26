@@ -415,5 +415,6 @@ gotoku is unchanged. Not tried in a call.
 ## Revision 2026-12-26: programs return Promises instead of awaiting
 
 Every example used `await`, so one slow call held back the quick ones. The `run_code` description and both code
-prompts now say to return the Promises in an object (irori-agent's wording): each arrives when it is ready.
+prompts now show both forms side by side: return the Promise to only see a result (each arrives when it is ready,
+irori-agent's wording), await it to use it in the code.
 Checked by test with fake tools; not tried on a real model.
