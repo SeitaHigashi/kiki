@@ -139,6 +139,9 @@ call at a time).
   channel's memories, schedules and recent conversation, the learned notes and the tools (web, workspace,
   `schedule`, `send_message` for a URL or code). What is said is stored like messages of that channel, marked
   as spoken, so the written side can refer to it later, and the other way round.
+- **Short answers:** kiki answers in one sentence (two at most) and stays silent when no answer is needed.
+  Longer content goes into a workspace file attached in the text channel (`SANDBOX_ENABLE=1`), otherwise
+  into a message there.
 - **What differs from a written turn:** the prompt (`prompts/voice.md`), the LLM (`VOICE_LLM_*`), and that
   it does not wait behind a running text turn.
 - **Who is heard:** only `VOICE_USERS`. Other people's audio is neither decoded nor sent anywhere.
