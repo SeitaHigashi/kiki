@@ -30,7 +30,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - `LOG_CHANNELS` (optional): channel ids, comma-separated, at most one per server and not in
      `ALLOWED_CHANNELS`. Each tick's initial context (system prompt + first user message, as a `.md`
      attachment) and every tool call (name, arguments, truncated result) are posted
-     to the log channel in the same server as the tick's channel; DMs are not logged. Anyone who
+     to the log channel in the same server as the tick's channel; DMs are not logged. A voice call
+     also posts each answer there (what was heard, what kiki said, and its context). Anyone who
      can view a log channel sees search queries, fetched pages and memories, so restrict it.
    - `LLM_BASE_URL`, `LLM_MODEL`: e.g. `chat`, the llama-swap alias.
    - `LLM_API_KEY` (optional): sent as `Authorization: Bearer`; not needed for local llama-swap.

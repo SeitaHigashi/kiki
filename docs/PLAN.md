@@ -381,3 +381,9 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 
 - `CODE_MODE=1` now covers voice turns too (Seita: code mode was meant for voice). Only `run_code` is direct there; the model's text outside it is spoken. Written messages that arrive during a call are still left to the ticks.
 - Not tried in a real call.
+
+## Revision 2026-12-26: voice turns in the log channel
+
+A voice turn posted only its tool calls to the log channel, so a plain spoken answer left no trace.
+After each answer it now posts what was heard and what kiki said (< 2000 chars), then the initial
+context file, as ticks do. The process log (stderr) still has no spoken words.

@@ -377,6 +377,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if self.code_mode {
             system.push_str(VOICE_CODE_PROMPT);
         }
+        let heard_from = intro.len(); // what was heard is appended to the intro
         let mut msgs = vec![Message::new("system", system), Message::new("user", intro)];
         let out = loop {
             let mut t = Turn::new(Mode::Voice, Some(channel), Instant::now(), now_ms);
@@ -401,19 +402,38 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         if !said.is_empty() {
             self.db(|s| s.record_bot_message(spoken_id(now_ms), channel, &format!("{SPOKEN}{}", said.join("\n")), now_ms))?;
         }
+        // after the answer, so that posting does not delay it
+        if let Some(log) = self.log_channel_for(channel) {
+            let mut text = format!("<#{channel}> 🔊 voice turn{}", msgs[1].text()[heard_from..].replace('\n', "\n> "));
+            for m in &msgs[2..] {
+                match m.role.as_str() {
+                    "user" => text += &format!("\n> {}", m.text().replace('\n', "\n> ")),
+                    "assistant" if !m.text().is_empty() => text += &format!("\nkiki: {}", m.text()),
+                    _ => {}
+                }
+            }
+            if let Err(e) = self.discord.send(log, &truncate(&text, 1900), None, None).await {
+                tracing::warn!(error = %e, "posting voice log failed");
+            }
+            self.post_context(channel, log, now_ms, &msgs[0].text(), &msgs[1].text()).await;
+        }
         out
     }
 
     /// Runs gotoku's loop (LLM <-> tools) until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, t: Turn, system: String, user: String) -> Result<Outcome> {
         if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
-            let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
-            if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{}.md", t.now_ms), &data).await {
-                tracing::warn!(error = %e, "posting initial context failed");
-            }
+            self.post_context(ch, log, t.now_ms, &system, &user).await;
         }
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
         self.run_msgs(t, &mut msgs, None).await.map(Option::unwrap_or_default)
+    }
+
+    async fn post_context(&self, ch: u64, log: u64, now_ms: i64, system: &str, user: &str) {
+        let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
+        if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{now_ms}.md"), &data).await {
+            tracing::warn!(error = %e, "posting initial context failed");
+        }
     }
 
     /// The loop itself. `None` only with a `voice`: someone went on speaking before the answer began.
@@ -2195,6 +2215,10 @@ mod voice_tests {
         a.store.lock().unwrap().insert_message(&written(1, "牛乳ある？")).unwrap();
         a.store.lock().unwrap().mark_read(&[1]).unwrap();
         a.store.lock().unwrap().insert_message(&written(2, "あとで読んで")).unwrap();
+        a.log_channels = vec![900];
+        for ch in [10, 900] {
+            a.store.lock().unwrap().set_kv(&format!("guild:{ch}"), "1").unwrap();
+        }
 
         let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
         let llm = Arc::clone(&a.llm);
@@ -2211,7 +2235,10 @@ mod voice_tests {
         assert!(!user.contains("あとで読んで"), "unread messages are left to the tick: {user}");
 
         let sent = a.discord.calls.lock().unwrap().clone();
+        let (logged, sent): (Vec<_>, Vec<_>) = sent.into_iter().partition(|c| matches!(c, Call::Send { channel: 900, .. } | Call::File { channel: 900, .. }));
         assert!(matches!(&sent[..], [Call::Send { channel: 10, reply_to: None, .. }]), "the notice is in the text channel: {sent:?}");
+        let logged = format!("{logged:?}");
+        assert!(logged.contains("> alice: 牛乳を買いたい") && logged.contains("kiki: わかった。10分後に言うね。") && logged.contains("context-10-"), "{logged}");
         {
             let s = a.store.lock().unwrap();
             assert_eq!(s.list_schedules(10).unwrap()[0].created_by, "alice <@7>");
