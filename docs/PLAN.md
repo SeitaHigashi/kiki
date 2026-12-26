@@ -402,3 +402,12 @@ gotoku is unchanged. Not tried with a real model or call.
 - Calls that only read now run together. A direct call to a tool that lives in `run_code` is now "unknown tool".
 - Voice: words spoken while the turn only waits for a late result are answered after it.
 - Not tried on a real model or a real call.
+
+## Revision 2026-12-26: speaking is a tool in calls
+
+The voice LLM ran with `tool_choice` auto and its plain text was read out, so it said 「続きを待ちます」
+instead of calling `wait`. As Seita asked, it now speaks only through `say` (like `send_message` in the
+text side), stays quiet with `ignore` or `wait`, and voice turns send `tool_choice=required`.
+`agent/patience.rs` turns `say`'s text into the reply's text once the call is complete (not while it streams:
+Seita chose to try that first and accepts the slower answer), `say` ends the turn without another round, and
+gotoku is unchanged. Not tried in a call.
