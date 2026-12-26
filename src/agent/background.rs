@@ -17,6 +17,9 @@ use super::{log_entry, tools, Agent, Ctx, DiscordOut, Turn};
 /// gotoku's wording for calls that run one at a time, and how kiki runs them.
 const SERIAL: &str = "Calls run one at a time, in order. ";
 const BACKGROUND: &str = "Calls that only read run together; calls that change something run one at a time, in order. \
+    To only see results, return the Promises without await, `return {a: web_fetch({url: A}), b: web_fetch({url: B})}` \
+    (a failure or a slow one then touches only its own value). To use a result in the code, await it first: \
+    `const s = await web_search({query: q}); return {page: web_fetch({url: s.results[0].url})}`. \
     What is not ready after about 5 s comes back as {\"status\", \"id\"} and its result arrives later by itself. ";
 
 /// Calls that only read: they may run next to each other.
