@@ -17,9 +17,9 @@ pub(super) fn schemas() -> Vec<Value> {
     vec![
         tool(
             "schedule",
-            "Schedule a task in the current channel: at that time you get a turn with `prompt` as the task and must post \
+            "Schedule a task in the current channel at `at` (local time \"YYYY-MM-DD HH:MM\") or `in_minutes`: at that time you get a turn with `prompt` as the task and must post \
              the result. Use for reminders (\"remind me in 3 days\") and recurring posts (\"every Monday 9:00\"). \
-             Give exactly one of `at` (local time \"YYYY-MM-DD HH:MM\") or `in_minutes`. `repeat`: none (default), \
+             Give exactly one of `at` or `in_minutes`. `repeat`: none (default), \
              daily, or weekly (same weekday and time as `at`). `in_minutes` counts from the request message, not from now. \
              A confirmation with the id and the resolved time is posted to the channel automatically: do not repeat it.",
             json!({
