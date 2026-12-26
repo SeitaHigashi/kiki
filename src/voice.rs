@@ -2,7 +2,7 @@
 //! answers out. The answers are turns of the agent loop (`Agent::voice_turn`); here are Discord and audio.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
@@ -16,7 +16,7 @@ use songbird::{driver::DecodeMode, Call, Config, CoreEvent, Event, EventContext,
 use symphonia as _; // only for its "pcm" feature
 use tokio::sync::{mpsc, Notify};
 
-use crate::agent::{Agent, DiscordOut};
+use crate::agent::{Agent, DiscordOut, Patience};
 use crate::store::Msg;
 use crate::{env_or, unix_ms};
 
@@ -280,8 +280,8 @@ async fn talk<D: DiscordOut>(
 ) -> Result<()> {
     let (utterances, mut heard) = mpsc::unbounded_channel();
     let (mouth, mut sentences) = mpsc::unbounded_channel::<String>();
-    let llm = Arc::clone(&agent.llm);
-    let voice = gotoku::voice::Voice::new(&*llm, FILLER, mouth);
+    let patience = Patience::new(agent.llm.clone());
+    let voice = gotoku::voice::Voice::new(&patience, FILLER, mouth);
     // when the latest unanswered utterance ended
     let waiting: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -290,8 +290,12 @@ async fn talk<D: DiscordOut>(
         loop {
             tokio::select! {
                 h = rx.recv() => room.hear(&h.unwrap_or(Heard::Gone), &s.users, Instant::now())?,
-                _ = tick.tick() => for u in room.finished(Instant::now()) {
-                    utterances.send(u)?;
+                _ = tick.tick() => {
+                    for u in room.finished(Instant::now()) {
+                        patience.transcribing.fetch_add(1, Ordering::Relaxed);
+                        utterances.send(u)?;
+                    }
+                    patience.speaking.store(room.speakers.values().any(Speaker::talking), Ordering::Relaxed);
                 }
             }
         }
@@ -319,6 +323,7 @@ async fn talk<D: DiscordOut>(
                 }
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "transcription failed"),
             }
+            patience.transcribing.fetch_sub(1, Ordering::Relaxed);
         }
     };
     let speak = async {
@@ -331,7 +336,7 @@ async fn talk<D: DiscordOut>(
     let converse = async {
         loop {
             let words = voice.listen().await;
-            match agent.voice_turn(text_channel, &voice, words, unix_ms()).await {
+            match agent.voice_turn(text_channel, &voice, &patience, words, unix_ms()).await {
                 Ok(o) => {
                     tracing::info!(end = ?o.end, calls = o.calls.len(), "answered");
                     ticks.notify_one();

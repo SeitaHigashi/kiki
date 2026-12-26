@@ -137,7 +137,9 @@ kiki's channel, when kiki is moved or disconnected, or with `/voice join` from a
 call at a time).
 
 - **Flow:** Discord audio → speech to text → a turn of the agent loop → text to speech, one sentence at a
-  time while the LLM is still writing. Words that arrive before the answer starts join the question. kiki
+  time while the LLM is still writing. Words that arrive before the answer starts join the question.
+  When what was said sounds unfinished, the LLM calls `wait` and kiki says nothing until the rest arrives, or
+  until nobody has been heard for 2 seconds, and then answers. kiki
   cannot be cut off yet: it finishes the sentences it has begun.
 - **The same kiki:** the call belongs to the text channel where `/voice join` was run. It shares that
   channel's memories, schedules and recent conversation, the learned notes and the tools (web, workspace,
