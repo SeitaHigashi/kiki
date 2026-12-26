@@ -303,7 +303,7 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
   - A reaction that is removed and re-added after being seen does not wake the bot again.
   - Bot messages in `context` have no `reply_to`.
   - `cargo fmt` has never been applied. There is no rustfmt config, and the diff is large.
-- **Previously deferred:** exposing the tools over MCP (rmcp stdio); voice, image generation.
+- **Previously deferred:** exposing the tools over MCP (rmcp stdio); image generation.
 
 ## Revision 2026-12-07: edit/delete own messages
 
@@ -347,3 +347,15 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - Settings that differ from gotoku's defaults: `coach` and `require_answer` are off (staying quiet is a valid turn; `Turn::refuse_end` decides when an answer is owed), and results are not clipped (`read_chat` marks messages as read, so a clip would lose them; the tools cap their own output).
 - New behaviour from the loop: broken JSON arguments, near-miss tool names and calls written as text are repaired; arguments are checked against the schema before a tool runs (a missing required one is an error for the model, so `ignore` needs `reason` and `done` needs `idle_thought`); the third identical call in a row is not run.
 - The log channel also shows calls the loop refused. Posts now go out together after each round of calls instead of after each call.
+
+## Revision 2026-12-26: voice calls
+
+- `/voice join` | `leave` (`src/voice.rs`): kiki joins the voice channel of a user in `VOICE_USERS` and talks. Off without `VOICE_USERS`: no command, no extra gateway intents (`GUILDS`, `GUILD_VOICE_STATES` are added only with voice), same prompts and tools as before. Broken voice settings turn only voice off.
+- Pipeline: songbird 0.6.1 receives RTP (own Opus decoding per speaker, because songbird's decoder reads the DAVE tail) → utterance after 500 ms of quiet → STT → `Agent::voice_turn` → TTS per sentence → songbird queue. STT, LLM and TTS are OpenAI-compatible, OpenRouter by default.
+- `voice_turn` is a turn of the agent loop with `Mode::Voice`: same store, memories, notes, tools and log channel, prompt rebuilt from the DB each time. It differs in the prompt (`prompts/voice.md`), the LLM (`VOICE_LLM_*`), the last 30 handled messages as context instead of 10, the end (plain text, no `done`), and the tools that make no sense out loud (`read_chat`, `add_reaction`, `create_thread`, `edit_message`, `delete_message`, `ignore`, `sleep`, `done`).
+- The turn belongs to the text channel where `/voice join` was run. Words and replies are stored there as handled messages that start with `🔊 ` (`SPOKEN`) and have made-up ids; `read_chat` shows them as `spoken_in_voice_call` without an id. They do not count towards a reflection. Unread written messages stay with the ticks.
+- Answers run beside `run_ticks`, not in its queue, on a second `Agent` over the same store: behind a text turn of 10 s or more a spoken answer would be useless. After each answer the tick loop is woken, because the call may have made a schedule.
+- Words that arrive before the answer starts restart the round (gotoku `voice::Voice`); words during a tool join after its result.
+- Ends on `/voice leave`, when the last listed user leaves the channel (asked over REST, no cache), or when the connection is gone (`DriverDisconnect`, also when kiki is moved).
+- `gotoku` is pinned by `rev` and moves from `d3a377b` to the commit with the `voice` feature. All dry-run fixtures sent byte-identical requests to a scripted LLM before and after (2026-12-26).
+- Not done: stopping the answer when someone speaks over it, end of turn by meaning instead of 500 ms, staying quiet when people talk to each other and not to kiki.

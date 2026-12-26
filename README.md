@@ -22,7 +22,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - Copy the token.
    - Invite the bot (OAuth2 URL Generator, scopes `bot` and `applications.commands`) with these permissions: View
      Channels, Send Messages, Read Message History, Add Reactions, Embed Links, and for `create_thread`
-     Create Public Threads and Send Messages in Threads.
+     Create Public Threads and Send Messages in Threads. For voice calls also Connect and Speak.
 2. **Configure.** `cp .env.example .env`, then `chmod 600 .env` and fill in:
    - `DISCORD_TOKEN`
    - `ALLOWED_CHANNELS`: channel ids, comma-separated. The bot reads and posts only in these.
@@ -45,6 +45,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      (`list_files`, `read_file`, `write_file`, `run_command`); see "Workspace" below.
      `SANDBOX_DIR` overrides its folder (default `~/.local/state/kiki/workspace`).
      `SANDBOX_NET_ALLOW` (default empty = no network) lists HTTPS hosts `run_command` may reach.
+   - `VOICE_USERS`, `VOICE_API_KEY` (optional): voice calls; see "Voice calls" below.
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
 
 ## Run
@@ -117,8 +118,38 @@ ephemeral; the usual ⏰/📝/✏️/🗑️ notices still post to the channel.
 | `/wake minutes` (Manage Server) | `sleep`: makes kiki look at the channel again after N minutes |
 | `/files list` \| `read` (Manage Server, sandbox on) | `list_files`, `read_file` |
 | `/notes` (Manage Server) | none: shows the learned reflection notes (global, from every server) |
+| `/voice join` \| `leave` (`VOICE_USERS` only) | none: starts or ends a voice call |
 
-Commands queue behind a running tick, so a reply can take a few seconds.
+Commands queue behind a running tick, so a reply can take a few seconds. `/voice` does not queue.
+
+## Voice calls
+
+Off unless `VOICE_USERS` (comma-separated user ids) and `VOICE_API_KEY` (OpenRouter) are set; then
+`voice disabled` in the log says what is wrong with the settings, and the text side runs as before.
+
+Go into a voice channel and run `/voice join` in an allowed text channel: kiki joins you, listens, and
+answers out loud. `/voice leave` ends the call. It also ends when the last user of `VOICE_USERS` leaves
+kiki's channel, when kiki is moved or disconnected, or with `/voice join` from another channel (one
+call at a time).
+
+- **Flow:** Discord audio → speech to text → a turn of the agent loop → text to speech, one sentence at a
+  time while the LLM is still writing. Words that arrive before the answer starts join the question. kiki
+  cannot be cut off yet: it finishes the sentences it has begun.
+- **The same kiki:** the call belongs to the text channel where `/voice join` was run. It shares that
+  channel's memories, schedules and recent conversation, the learned notes and the tools (web, workspace,
+  `schedule`, `send_message` for a URL or code). What is said is stored like messages of that channel, marked
+  as spoken, so the written side can refer to it later, and the other way round.
+- **What differs from a written turn:** the prompt (`prompts/voice.md`), the LLM (`VOICE_LLM_*`), and that
+  it does not wait behind a running text turn.
+- **Who is heard:** only `VOICE_USERS`. Other people's audio is neither decoded nor sent anywhere.
+- **What leaves the machine:** the listed users' speech, and everything a turn sends its LLM (the prompt,
+  recent messages of this server's allowed channels, memories and pages it looks up) go to `VOICE_BASE_URL`,
+  OpenRouter by default, also when the text LLM is local. `VOICE_LLM_BASE_URL` can keep the LLM part local.
+- **Log:** lengths and times of the speech (`reply_s` = from the end of the speech to kiki's voice), and
+  tool calls as in any turn.
+- **Other models:** `VOICE_LLM_MODEL`, `VOICE_LLM_REASONING_EFFORT`, `VOICE_STT_MODEL`, `VOICE_TTS_MODEL`,
+  `VOICE_TTS_VOICE`. `VOICE_LLM_BASE_URL` (+ `VOICE_LLM_API_KEY`) sends only the LLM part elsewhere,
+  e.g. to llama-swap; the OpenRouter key is not sent there.
 
 ## Schedules (reminders and recurring posts)
 

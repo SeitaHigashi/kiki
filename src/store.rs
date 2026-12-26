@@ -203,6 +203,17 @@ fn msg_from_row(r: &Row) -> rusqlite::Result<Msg> {
     })
 }
 
+/// Starts the stored text of what was said in a voice call (`messages` and `bot_messages`).
+pub const SPOKEN: &str = "🔊 ";
+
+/// A row id for spoken words, which have no Discord message: laid out like a snowflake, so it sorts by time.
+pub fn spoken_id(now_ms: i64) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x3f_ffff;
+    ((now_ms - DISCORD_EPOCH_MS).max(0) as u64) << 22 | n
+}
+
 pub const BOT_AUTHOR: &str = "you (bot)";
 
 const MSG_COLS: &str = "id, channel_id, author_id, author, content, reply_to, created_at, mentions_me";
@@ -402,23 +413,25 @@ impl Store {
         Ok(())
     }
 
-    /// Most recent bot messages, oldest first: (id, channel_id, content).
+    /// Most recent bot messages, oldest first: (id, channel_id, content). Without what was said in calls:
+    /// nobody can react to it, and `notes` are about writing.
     pub fn recent_bot_messages(&self, limit: usize) -> rusqlite::Result<Vec<(u64, u64, String)>> {
         let mut st = self.conn.prepare(
             "SELECT id, channel_id, content FROM
-               (SELECT * FROM bot_messages ORDER BY created_at DESC, id DESC LIMIT ?1)
+               (SELECT * FROM bot_messages WHERE content NOT LIKE ?2 || '%' ORDER BY created_at DESC, id DESC LIMIT ?1)
              ORDER BY created_at, id",
         )?;
-        let rows = st.query_map(params![limit as i64], |r| {
+        let rows = st.query_map(params![limit as i64, SPOKEN], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?))
         })?;
         rows.collect()
     }
 
+    /// Counts what `recent_bot_messages` returns.
     pub fn bot_messages_since(&self, since_ms: i64) -> rusqlite::Result<usize> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM bot_messages WHERE created_at > ?1",
-            params![since_ms],
+            "SELECT COUNT(*) FROM bot_messages WHERE created_at > ?1 AND content NOT LIKE ?2 || '%'",
+            params![since_ms, SPOKEN],
             |r| r.get::<_, i64>(0).map(|n| n as usize),
         )
     }

@@ -321,7 +321,7 @@ pub(super) fn schemas(sandbox: Option<&Sandbox>) -> Vec<Value> {
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     fn sandbox(&self) -> Result<&Sandbox> {
-        self.sandbox.as_ref().ok_or_else(|| anyhow!("the workspace is not enabled"))
+        self.sandbox.as_deref().ok_or_else(|| anyhow!("the workspace is not enabled"))
     }
 
     /// The `attach_path` file of a send_message as (filename, text), read through the sandbox.
@@ -611,7 +611,7 @@ mod tests {
         std::fs::write(ws.join("out/report.txt"), "hello\n").unwrap();
         std::fs::write(ws.join("big.txt"), "x".repeat(OUTPUT_BYTES + 1)).unwrap();
         let mut a = agent(vec![]);
-        a.sandbox = Some(real(&ws, vec![]));
+        a.sandbox = Some(std::sync::Arc::new(real(&ws, vec![])));
         let mut t = crate::agent::Turn::new(Mode::Tick, Some(10), std::time::Instant::now(), 1_000_000);
         let v = send(&mut a, &mut t, json!({"channel_id": 10, "content": "here", "attach_path": "out/report.txt"})).await;
         assert_eq!(v["ok"], true, "{v}");

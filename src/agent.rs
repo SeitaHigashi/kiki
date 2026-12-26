@@ -11,17 +11,21 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 
+use gotoku::voice::{push_words, Voice};
 use gotoku::{Hooks, Llm, LoopConfig, Message, Outcome, Output, Tool, ToolCall, Toolbox};
 #[cfg(test)]
 use gotoku::{llm::FunctionCall, Delta, EndReason, Reply};
-use crate::store::{Msg, Schedule, Store};
+use crate::store::{spoken_id, Msg, Schedule, Store, SPOKEN};
 use crate::timing::RateLimiter;
 
 mod tools;
-use tools::{tool_schemas, SANDBOX_PROMPT};
+use tools::{tool_schemas, CONTEXT_MAX_AGE_MS, SANDBOX_PROMPT};
 pub use tools::{Sandbox, SandboxConfig, Web};
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
+const VOICE_PROMPT: &str = include_str!("../prompts/voice.md");
+/// Handled messages (spoken and written) an answer in a call starts with.
+const VOICE_CONTEXT: usize = 30;
 const REFLECTION_PROMPT: &str = "You are reviewing your own recent behaviour as a Discord chat member. \
 Look at what you posted and how people reacted or replied. Then call update_notes with a short \
 list (at most 5 short bullet points) of concrete style guidelines for yourself: what worked, \
@@ -108,6 +112,8 @@ pub trait DiscordOut: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
     Tick,
+    /// An answer in a voice call; `channel` is the text channel kiki was called from.
+    Voice,
     Reflection,
 }
 
@@ -147,7 +153,8 @@ impl Turn {
     /// without a post, is refused
     /// once (returns the refusal); the second attempt goes through.
     fn refuse_end(&mut self) -> Option<&'static str> {
-        if self.end_refused {
+        // in a call the spoken reply is the answer
+        if self.end_refused || self.mode == Mode::Voice {
             return None;
         }
         let why = if self.must_post && !self.sent {
@@ -188,7 +195,7 @@ pub struct Agent<L, D> {
     /// web_search / web_fetch; None hides both tools.
     pub web: Option<Web>,
     /// Workspace tools in a bubblewrap sandbox; None hides them (default).
-    pub sandbox: Option<Sandbox>,
+    pub sandbox: Option<Arc<Sandbox>>,
     /// Per-server log channels (LOG_CHANNELS); tick tool calls are posted to the one in the
     /// same guild as the tick's channel.
     pub log_channels: Vec<u64>,
@@ -202,13 +209,18 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
     fn system_prompt(&self, channel: u64) -> Result<String> {
+        self.prompt_on(SYSTEM_PROMPT, channel)
+    }
+
+    /// `base` with the bot's name, the learned notes and the other channels filled in.
+    fn prompt_on(&self, base: &str, channel: u64) -> Result<String> {
         // Discord nickname of the bot in this channel's server (set by the gateway handler),
         // else its global name.
         let name = self.db(|s| {
             let root = s.root_channel(channel)?;
             Ok(s.get_kv(&format!("bot_name:{root}"))?.or(s.get_kv("bot_name")?))
         })?;
-        let mut p = SYSTEM_PROMPT.replace("{name}", name.as_deref().unwrap_or("the bot"));
+        let mut p = base.replace("{name}", name.as_deref().unwrap_or("the bot"));
         if self.sandbox.is_some() {
             p.push_str(SANDBOX_PROMPT);
         }
@@ -300,19 +312,67 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         self.run_loop(t, system, user).await
     }
 
+    /// One answer in a voice call that was started from `channel`: a turn like any other, on the same store,
+    /// memories and tools, with `words` instead of unread messages and the reply going out through `voice`.
+    /// What was said is stored as handled messages of `channel`, so later turns, spoken or written, know it.
+    pub async fn voice_turn(&mut self, channel: u64, voice: &Voice<'_, Msg>, mut words: Vec<Msg>, now_ms: i64) -> Result<Outcome> {
+        let mut earlier = String::new();
+        for m in self.db(|s| s.context(channel, VOICE_CONTEXT, now_ms - CONTEXT_MAX_AGE_MS))? {
+            let line = match m.content.strip_prefix(SPOKEN) {
+                Some(said) => format!("{}: {said}\n", m.author),
+                None => format!("（文字）{}: {}\n", m.author, truncate(&m.content, BACKGROUND_CHARS)),
+            };
+            earlier.push_str(&line);
+        }
+        let intro = format!(
+            "Current time: {}. Text channel: {channel}.{}\n# これまで\n{earlier}\n# いま聞こえた言葉",
+            fmt_local(now_ms, self.tz_offset_h),
+            self.memory_hint(channel, now_ms)?
+        );
+        let mut msgs = vec![Message::new("system", self.prompt_on(VOICE_PROMPT, channel)?), Message::new("user", intro)];
+        let out = loop {
+            let mut t = Turn::new(Mode::Voice, Some(channel), Instant::now(), now_ms);
+            // id 0: there is no message a notice could reply to
+            t.request = words.last().cloned(); // `words` is stored below
+            t.stale_refused.insert(channel); // written messages that arrive meanwhile are for the ticks
+            for m in words {
+                push_words(&mut msgs, format!("{}: {}", m.author, m.content));
+                self.db(|s| {
+                    let m = Msg { id: spoken_id(now_ms), channel_id: channel, content: format!("{SPOKEN}{}", m.content), created_at: now_ms, ..m };
+                    s.insert_message(&m)?;
+                    s.mark_read(&[m.id])
+                })?;
+            }
+            match self.run_msgs(t, &mut msgs, Some(voice)).await {
+                Ok(None) => words = voice.listen().await, // they went on speaking
+                Ok(Some(o)) => break Ok(o),
+                Err(e) => break Err(e),
+            }
+        };
+        let said: Vec<String> = msgs.iter().filter(|m| m.role == "assistant").map(Message::text).filter(|t| !t.is_empty()).collect();
+        if !said.is_empty() {
+            self.db(|s| s.record_bot_message(spoken_id(now_ms), channel, &format!("{SPOKEN}{}", said.join("\n")), now_ms))?;
+        }
+        out
+    }
+
     /// Runs gotoku's loop (LLM <-> tools) until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, t: Turn, system: String, user: String) -> Result<Outcome> {
-        let tools = tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref());
-        let log = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?)));
-        if let Some((ch, log)) = log {
+        if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
             let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
             if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{}.md", t.now_ms), &data).await {
                 tracing::warn!(error = %e, "posting initial context failed");
             }
         }
         let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
+        self.run_msgs(t, &mut msgs, None).await.map(Option::unwrap_or_default)
+    }
+
+    /// The loop itself. `None` only with a `voice`: someone went on speaking before the answer began.
+    async fn run_msgs(&mut self, t: Turn, msgs: &mut Vec<Message>, voice: Option<&Voice<'_, Msg>>) -> Result<Option<Outcome>> {
+        let log = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?)));
         let mut toolbox = Toolbox::new();
-        for schema in tools {
+        for schema in tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_deref()) {
             toolbox.add(KikiTool(schema));
         }
         let cfg = LoopConfig {
@@ -322,12 +382,18 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             require_answer: false,
             // the tools cap their own output, and read_chat marks as read what a clip would hide
             max_result_chars: 0,
+            // a spoken answer ends with its last word
+            done_tool: voice.is_none(),
             ..Default::default()
         };
         let llm = Arc::clone(&self.llm);
         let turn = Arc::new(tokio::sync::Mutex::new(t));
         let mut watch = Watch { turn: Arc::clone(&turn), discord: Arc::clone(&self.discord), log, pending: Vec::new() };
-        let out = gotoku::run(&*llm, &mut msgs, &toolbox, &mut Ctx { agent: self, turn }, &mut watch, &cfg).await;
+        let mut ctx = Ctx { agent: self, turn };
+        let out = match voice {
+            Some(v) => v.answer(msgs, &toolbox, &mut ctx, &mut watch, &cfg).await,
+            None => gotoku::run(&*llm, msgs, &toolbox, &mut ctx, &mut watch, &cfg).await.map(Some),
+        };
         watch.flush().await;
         out
     }
@@ -424,7 +490,8 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             Err(e) => json!({"error": e.to_string()}),
         };
         let unread = self.db(|s| s.unread_count(t.channel)).unwrap_or(0);
-        if unread > 0 {
+        // a call leaves written messages to the ticks
+        if unread > 0 && t.mode != Mode::Voice {
             v["new_unread"] = unread.into();
         }
         v
@@ -546,9 +613,12 @@ pub(crate) mod fakes {
 
     #[async_trait]
     impl Llm for ScriptedLlm {
-        async fn chat(&self, messages: &[Message], _tools: &[Value], _: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
+        async fn chat(&self, messages: &[Message], _tools: &[Value], on_delta: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
             self.requests.lock().unwrap().push(messages.to_vec());
             let next = self.replies.lock().unwrap().pop_front();
+            if let Some(m) = &next {
+                on_delta(Delta::Text(&m.text()));
+            }
             Ok(Reply { message: next.unwrap_or_else(|| Message::new("assistant", "")), ..Default::default() })
         }
     }
@@ -1996,5 +2066,69 @@ mod memory_tests {
         let pos = |n: &str| tick.iter().position(|x| x == n).unwrap();
         assert!(pos("cancel_schedule") < pos("save_memory") && pos("search_memory") < pos("done"));
         assert!(!names(Mode::Reflection).iter().any(|n| n.ends_with("_memory")));
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::fakes::*;
+    use super::*;
+    use gotoku::testing::text;
+
+    const NOW_MS: i64 = 1_796_000_000_000;
+
+    fn said(content: &str) -> Msg {
+        Msg { id: 0, author: "alice".into(), created_at: NOW_MS, ..msg(0, 7, 0, content) }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_a_turn_of_the_text_channel() {
+        let mut a = agent(vec![
+            reply(vec![call("schedule", json!({"prompt": "牛乳", "in_minutes": 10}))]),
+            text("わかった。10分後に言うね。"),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+        ]);
+        let written = |id, content: &str| Msg { created_at: NOW_MS - 1000, ..msg(id, 7, 0, content) };
+        a.store.lock().unwrap().insert_message(&written(1, "牛乳ある？")).unwrap();
+        a.store.lock().unwrap().mark_read(&[1]).unwrap();
+        a.store.lock().unwrap().insert_message(&written(2, "あとで読んで")).unwrap();
+
+        let (mouth, mut spoken) = tokio::sync::mpsc::unbounded_channel();
+        let llm = Arc::clone(&a.llm);
+        let voice = Voice::new(&*llm, "", mouth);
+        voice.hear(said("10分後に教えて")); // before the answer began
+        let o = a.voice_turn(10, &voice, vec![said("牛乳を買いたい")], NOW_MS).await.unwrap();
+        assert_eq!(o.calls.len(), 1, "{:?}", o.calls);
+        assert_eq!((spoken.try_recv().unwrap(), spoken.try_recv().unwrap()), ("わかった。".into(), "10分後に言うね。".into()));
+
+        let first = &a.llm.requests.lock().unwrap()[0].clone();
+        assert!(first[0].text().contains("音声通話"));
+        let user = first[1].text();
+        assert!(user.contains("（文字）user7: 牛乳ある？") && user.ends_with("alice: 牛乳を買いたい\nalice: 10分後に教えて"), "{user}");
+        assert!(!user.contains("あとで読んで"), "unread messages are left to the tick: {user}");
+
+        let sent = a.discord.calls.lock().unwrap().clone();
+        assert!(matches!(&sent[..], [Call::Send { channel: 10, reply_to: None, .. }]), "the notice is in the text channel: {sent:?}");
+        {
+            let s = a.store.lock().unwrap();
+            assert_eq!(s.list_schedules(10).unwrap()[0].created_by, "alice <@7>");
+            assert_eq!(s.unread_count(Some(10)).unwrap(), 1);
+            assert_eq!(s.bot_messages_since(0).unwrap(), 1, "only the notice counts towards a reflection");
+        }
+
+        // the written side goes on from there
+        a.tick(10, Instant::now(), NOW_MS + 1).await.unwrap();
+        let chat = a.llm.requests.lock().unwrap().last().unwrap()[1].text();
+        assert!(chat.contains(r#"{"author":"you (bot)","content":"わかった。10分後に言うね。","spoken_in_voice_call":true}"#), "{chat}");
+        assert!(chat.contains(r#""content":"牛乳を買いたい","spoken_in_voice_call":true"#), "{chat}");
+    }
+
+    #[test]
+    fn a_call_has_the_tools_of_a_tick_that_make_sense_out_loud() {
+        let names = |m| tool_schemas(m, None, None).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (tick, voice) = (names(Mode::Tick), names(Mode::Voice));
+        assert_eq!(tick.len(), voice.len() + 8);
+        assert!(["send_message", "schedule", "search_memory"].iter().all(|n| voice.iter().any(|v| v == n)));
+        assert!(!voice.iter().any(|v| v == "read_chat" || v == "done"));
     }
 }

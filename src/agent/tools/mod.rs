@@ -11,6 +11,7 @@ mod write;
 
 pub use sandbox::{Sandbox, SandboxConfig, PROMPT as SANDBOX_PROMPT};
 pub use web::Web;
+pub use read::CONTEXT_MAX_AGE_MS;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -33,9 +34,17 @@ fn id(d: &str) -> Value {
     json!({"type": "string", "description": d})
 }
 
+/// In a call the reply is spoken, the words come without `read_chat`, and spoken words are no messages one could react to.
+const NOT_IN_A_CALL: [&str; 8] = ["read_chat", "add_reaction", "create_thread", "edit_message", "delete_message", "ignore", "sleep", "done"];
+
 pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) -> Vec<Value> {
     match mode {
         Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(sandbox.is_some()), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
+        Mode::Voice => {
+            let mut v = tool_schemas(Mode::Tick, web, sandbox);
+            v.retain(|s| !NOT_IN_A_CALL.iter().any(|n| s["function"]["name"] == *n));
+            v
+        }
         Mode::Reflection => vec![control::update_notes_schema(), control::done_schema(mode)],
     }
 }
@@ -61,7 +70,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 impl<L: Llm, D: DiscordOut> Agent<L, D> {
     pub(super) async fn run_tool(&mut self, t: &mut Turn, name: &str, raw: &str) -> Result<Value> {
-        if !tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_ref()).iter().any(|s| s["function"]["name"] == name) {
+        if !tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_deref()).iter().any(|s| s["function"]["name"] == name) {
             bail!("unknown tool: {name}");
         }
         let args: Value = if raw.trim().is_empty() {

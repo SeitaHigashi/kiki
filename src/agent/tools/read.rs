@@ -6,14 +6,18 @@ use serde_json::{json, Value};
 use super::{id, opt_id, req_id, tool};
 use crate::agent::{truncate, Agent, DiscordOut, Turn, BACKGROUND_CHARS};
 use gotoku::Llm;
-use crate::store::{group_bursts, Msg, Store};
+use crate::store::{group_bursts, Msg, Store, SPOKEN};
 
 const CONTEXT_MESSAGES: usize = 10;
 /// `context` also stops at this age, so a stale topic is not taken for the current one.
-const CONTEXT_MAX_AGE_MS: i64 = 3 * 3_600_000;
+pub const CONTEXT_MAX_AGE_MS: i64 = 3 * 3_600_000;
 
 fn msg_json(m: &Msg, reactions: &[(String, u32)]) -> Value {
-    let mut v = json!({"id": m.id.to_string(), "content": m.content});
+    let mut v = match m.content.strip_prefix(SPOKEN) {
+        // no id: it is not a Discord message one could reply or react to
+        Some(said) => json!({"spoken_in_voice_call": true, "content": said}),
+        None => json!({"id": m.id.to_string(), "content": m.content}),
+    };
     if let Some(r) = m.reply_to {
         v["reply_to"] = r.to_string().into();
     }
