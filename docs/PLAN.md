@@ -377,6 +377,11 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - One program may make 3 changes (memory, schedule, poll, thread, edit, delete, write_file), of which 1 deletion. Sends follow the existing 3 per 60 s.
 - Not yet compared on the real LLM. Do that with all fixtures (`dryrun-code-reply` covers a long reply with a code block) with `CODE_MODE` 0 and 1; if broken JavaScript in sends is common, make `send_message` direct again.
 
+## Revision 2026-12-26: code mode in voice calls
+
+- `CODE_MODE=1` now covers voice turns too (Seita: code mode was meant for voice). Only `run_code` is direct there; the model's text outside it is spoken. Written messages that arrive during a call are still left to the ticks.
+- Not tried in a real call.
+
 ## Revision 2026-12-26: voice turns in the log channel
 
 A voice turn posted only its tool calls to the log channel, so a plain spoken answer left no trace.

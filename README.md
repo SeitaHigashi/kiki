@@ -44,7 +44,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      without it only `web_fetch` is offered.
    - `CODE_MODE` (optional, default `0`): `1` turns on code mode. The model calls `send_message`,
      `add_reaction` and the other tools as functions from a `run_code` JavaScript program (embedded
-     QuickJS); only `ignore` and `done` stay direct. Voice calls are not affected.
+     QuickJS); only `ignore` and `done` stay direct. Voice calls use it too (only `run_code` is direct there).
    - `SANDBOX_ENABLE` (optional, default `0`): `1` gives the bot a sandboxed workspace
      (`list_files`, `read_file`, `write_file`, `run_command`); see "Workspace" below.
      `SANDBOX_DIR` overrides its folder (default `~/.local/state/kiki/workspace`).
