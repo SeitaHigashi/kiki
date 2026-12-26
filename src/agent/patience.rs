@@ -25,7 +25,7 @@ pub fn wait_schema() -> Value {
 /// The LLM of a call, and what the call knows about people still talking.
 pub struct Patience {
     llm: Arc<dyn Llm>,
-    asked: AtomicBool,
+    asked: Arc<AtomicBool>,
     /// Someone's utterance is still going on.
     pub speaking: AtomicBool,
     /// Utterances that are still being turned into text.
@@ -34,7 +34,12 @@ pub struct Patience {
 
 impl Patience {
     pub fn new(llm: Arc<dyn Llm>) -> Self {
-        Self { llm, asked: AtomicBool::new(false), speaking: AtomicBool::new(false), transcribing: AtomicUsize::new(0) }
+        Self { llm, asked: Arc::default(), speaking: AtomicBool::new(false), transcribing: AtomicUsize::new(0) }
+    }
+
+    /// The flag behind [`Patience::take_asked`], for the turn that must not do anything else meanwhile.
+    pub fn asked(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.asked)
     }
 
     /// Whether the last reply asked to wait; asked once.

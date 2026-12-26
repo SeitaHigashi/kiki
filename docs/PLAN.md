@@ -395,3 +395,10 @@ Speech input can cut one sentence in two (500 ms of quiet ends an utterance). Vo
 nothing being transcribed) it answers what it has, without `wait`. Finished sentences take no extra time.
 The call is removed from the reply in `agent/patience.rs`, so it says no filler and leaves no history, and
 gotoku is unchanged. Not tried with a real model or call.
+
+## Revision 2026-12-26: code mode does not wait for slow programs
+
+- kiki has its own `run_code` on `gotoku::later` (moved from irori-agent, shared with it) instead of `LoopConfig::code`. After about 5 s the model gets `{status, id}`, can tell the person, and the result comes as a late result. The turn does not end while something is open.
+- Calls that only read now run together. A direct call to a tool that lives in `run_code` is now "unknown tool".
+- Voice: words spoken while the turn only waits for a late result are answered after it.
+- Not tried on a real model or a real call.

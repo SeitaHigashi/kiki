@@ -80,7 +80,7 @@ pub(super) fn schemas(attach: bool) -> Vec<Value> {
     ]
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub(super) async fn send_message(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let ch = Self::check_writable(t, req_id(args, "channel_id")?)?;
         self.check_channel(ch)?;
@@ -105,7 +105,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let last = chunks.len() - 1;
         let mut ids = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
-            if !self.limiter.try_acquire(ch, t.now) {
+            if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(ch, t.now) {
                 return Ok(json!({
                     "error": "rate limited: at most 3 messages per channel per 60s",
                     "sent_message_ids": ids,
@@ -160,7 +160,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         let hours = args.get("hours").and_then(Value::as_u64).filter(|h| (1..=768).contains(h)).ok_or_else(|| anyhow!("hours must be an integer from 1 to 768"))? as u16;
         let multi = args.get("multi").and_then(Value::as_bool).unwrap_or(false);
         self.check_stale(t, ch)?;
-        if !self.limiter.try_acquire(ch, t.now) {
+        if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(ch, t.now) {
             return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s"}));
         }
         let id = self.discord.send_poll(ch, question, &answers, hours, multi).await?;
@@ -186,7 +186,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
             bail!("content is empty");
         }
         self.check_stale(t, ch)?;
-        if !self.limiter.try_acquire(ch, t.now) {
+        if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(ch, t.now) {
             return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s"}));
         }
         let thread = self.discord.create_thread(ch, message, name).await?;
@@ -194,7 +194,7 @@ impl<L: Llm, D: DiscordOut> Agent<L, D> {
         t.responded = true;
         let mut ids = Vec::new();
         for chunk in split_message(content, DISCORD_MAX_CHARS) {
-            if !self.limiter.try_acquire(thread, t.now) {
+            if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(thread, t.now) {
                 return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s", "thread_id": thread.to_string(), "sent_message_ids": ids}));
             }
             let id = self.discord.send(thread, &chunk, None, None).await?;

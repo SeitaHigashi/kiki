@@ -46,7 +46,7 @@ pub(super) fn update_notes_schema() -> Value {
     )
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub(super) async fn ignore(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         if let Some(why) = t.refuse_end() {
             bail!(why);

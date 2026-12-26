@@ -442,7 +442,7 @@ fn set_status(shard: &Mutex<Option<ShardMessenger>>, text: &str) -> bool {
 
 /// Self-paced tick loop: runs a tick when the debounce window closes, the model's
 /// `sleep` wake time arrives or a schedule is due, and a reflection when one is due.
-async fn run_ticks<L: Llm, D: DiscordOut>(
+async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
     mut agent: Agent<L, D>,
     debouncer: Arc<Mutex<Debouncers>>,
     notify: Arc<Notify>,

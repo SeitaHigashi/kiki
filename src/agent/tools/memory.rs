@@ -92,7 +92,7 @@ fn clean_content(args: &Value) -> Result<String> {
     Ok(c.to_string())
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     fn expiry_label(&self, e: Option<i64>) -> String {
         e.map_or("期限なし".into(), |e| format!("期限 {}", fmt_local(e, self.tz_offset_h)))
     }

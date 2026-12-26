@@ -35,7 +35,7 @@ pub(super) fn schemas() -> Vec<Value> {
     ]
 }
 
-impl<L: Llm, D: DiscordOut> Agent<L, D> {
+impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub(super) async fn schedule(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
         let cur = t.channel.ok_or_else(|| anyhow!("no current channel in this turn"))?;
         let prompt = req_str(args, "prompt")?.trim();
