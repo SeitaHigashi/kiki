@@ -25,6 +25,8 @@ const BODY: f32 = 10.5;
 const LINE: f32 = 1.6;
 const MAX_BYTES: usize = 100 << 10;
 const MAX_PAGES: usize = 40;
+/// Layout and drop recurse once per level; unbounded nesting overflows the stack and kills the process.
+const MAX_DEPTH: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FontKind {
@@ -208,23 +210,27 @@ impl Inline {
         self.spans.push(Span { text: text.to_string(), style });
     }
 
-    fn text(&mut self, s: &str) {
-        if self.pending_space {
-            self.pending_space = false;
+    /// Turns a pending soft break into a space, except next to Japanese text.
+    fn space_before(&mut self, next: Option<char>) {
+        if std::mem::take(&mut self.pending_space) {
             let prev = self.spans.last().and_then(|s| s.text.chars().last());
-            let next = s.chars().next();
             if let (Some(p), Some(n)) = (prev, next) {
                 if !is_cjk(p) && !is_cjk(n) {
-                    let st = self.style();
+                    let st = Style { link: false, ..self.style() };
                     self.push(" ", st);
                 }
             }
         }
+    }
+
+    fn text(&mut self, s: &str) {
+        self.space_before(s.chars().next());
         let st = self.style();
         self.push(s, st);
     }
 
     fn code(&mut self, s: &str) {
+        self.space_before(s.chars().next());
         let mut st = self.style();
         st.code = true;
         self.push(s, st);
@@ -241,7 +247,6 @@ impl Inline {
     }
 
     fn start_link(&mut self, dest: &str) {
-        self.pending_space = false;
         self.links.push((dest.to_string(), self.spans.len()));
     }
 
@@ -282,6 +287,21 @@ fn push_block(frames: &mut [Frame], block: Block) {
     }
 }
 
+fn is_br(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />")
+}
+
+/// An HTML block is shown as the text it is (`Vec<String>`, `<div>`), minus comments and `<br>`.
+fn html_text(mut html: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, rest)) = html.split_once("<!--") {
+        out.push_str(before);
+        html = rest.split_once("-->").map_or("", |(_, after)| after);
+    }
+    out.push_str(html);
+    out.lines().filter(|l| !is_br(l)).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 /// Ends an inline run (a tight list item has no Paragraph events around its text).
 fn flush_inline(inline: &mut Option<Inline>, frames: &mut [Frame]) {
     if let Some(inl) = inline.take() {
@@ -315,7 +335,7 @@ fn plain_text(spans: &[Span]) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_markdown(src: &str) -> (Vec<Block>, Option<String>) {
+fn parse_markdown(src: &str) -> Result<(Vec<Block>, Option<String>)> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -326,9 +346,28 @@ fn parse_markdown(src: &str) -> (Vec<Block>, Option<String>) {
     let mut in_code: Option<String> = None;
     let mut table: Option<TableBuilder> = None;
     let mut title: Option<String> = None;
+    let mut html: Option<String> = None;
 
     for event in parser {
+        if frames.len() > MAX_DEPTH {
+            bail!("markdown is nested too deeply (max {MAX_DEPTH} levels)");
+        }
         match event {
+            Event::Start(Tag::HtmlBlock) => {
+                flush_inline(&mut inline, &mut frames);
+                html = Some(String::new());
+            }
+            Event::End(TagEnd::HtmlBlock) => {
+                let text = html_text(&html.take().unwrap_or_default());
+                if !text.is_empty() {
+                    push_block(&mut frames, Block::Paragraph(vec![Span { text, style: Style::default() }]));
+                }
+            }
+            Event::Html(s) => {
+                if let Some(h) = html.as_mut() {
+                    h.push_str(&s);
+                }
+            }
             Event::Start(Tag::Paragraph) => {
                 flush_inline(&mut inline, &mut frames);
                 inline = Some(Inline::default());
@@ -461,11 +500,12 @@ fn parse_markdown(src: &str) -> (Vec<Block>, Option<String>) {
                     inl.code(&s);
                 }
             }
-            Event::Html(s) | Event::InlineHtml(s) => {
+            Event::InlineHtml(s) => {
                 if let Some(inl) = inline_for(&mut inline, &frames) {
-                    let low = s.trim().to_ascii_lowercase();
-                    if matches!(low.as_str(), "<br>" | "<br/>" | "<br />") {
+                    if is_br(&s) {
                         inl.hard_break();
+                    } else if !s.starts_with("<!--") {
+                        inl.text(&s);
                     }
                 }
             }
@@ -531,7 +571,7 @@ fn parse_markdown(src: &str) -> (Vec<Block>, Option<String>) {
         Some(Frame::Doc(blocks)) => blocks,
         _ => Vec::new(),
     };
-    (blocks, title)
+    Ok((blocks, title))
 }
 
 #[derive(Clone, Debug)]
@@ -1151,7 +1191,7 @@ pub fn pdf(markdown: &str) -> Result<Vec<u8>> {
         bail!("markdown is too large (max {} KiB)", MAX_BYTES >> 10);
     }
     let fonts = fonts()?;
-    let (blocks, title) = parse_markdown(markdown);
+    let (blocks, title) = parse_markdown(markdown)?;
     if blocks.is_empty() {
         bail!("markdown has no content");
     }
@@ -1173,7 +1213,7 @@ mod tests {
 
     #[test]
     fn tight_list_items_keep_their_text() {
-        let (blocks, _) = parse_markdown("- 一つ目\n- 二つ目\n\n1. 最初\n2. 次\n");
+        let (blocks, _) = parse_markdown("- 一つ目\n- 二つ目\n\n1. 最初\n2. 次\n").unwrap();
         let text = |item: &Vec<Block>| -> String {
             item.iter()
                 .filter_map(|b| match b {
@@ -1205,11 +1245,44 @@ mod tests {
         assert!(pdf("<!-- only a comment -->").is_err());
     }
 
+    fn texts(src: &str) -> Vec<String> {
+        let (blocks, _) = parse_markdown(src).unwrap();
+        blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph(spans) => Some(spans.iter().map(|s| s.text.as_str()).collect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error() {
+        for mark in ["> ", "- "] {
+            assert!(pdf(&format!("{}x", mark.repeat(10_000))).is_err());
+            assert!(pdf(&format!("{}x", mark.repeat(10))).is_ok());
+        }
+    }
+
+    #[test]
+    fn angle_brackets_stay_in_the_text() {
+        assert_eq!(texts("returns Vec<String> and <T> here"), ["returns Vec<String> and <T> here"]);
+        assert_eq!(texts("<div>\nimportant\n</div>"), ["<div>\nimportant\n</div>"]);
+        assert_eq!(texts("a<!-- no --> b<br>c\n\n<!--\nhidden\n-->\n\nend"), ["a b\nc", "end"]);
+    }
+
+    #[test]
+    fn soft_breaks_space_code_and_links() {
+        assert_eq!(texts("Use\n`cargo` now"), ["Use cargo now"]);
+        assert_eq!(texts("see\n[docs](https://a.b) ok"), ["see docs (https://a.b) ok"]);
+        assert_eq!(texts("これは\n`code`"), ["これはcode"]);
+    }
+
     #[test]
     fn long_document_paginates() {
         let fonts = fonts().unwrap();
         let src = (0..80).map(|i| format!("段落 {i}。これは長い文書のテストです。")).collect::<Vec<_>>().join("\n\n");
-        let (blocks, _) = parse_markdown(&src);
+        let (blocks, _) = parse_markdown(&src).unwrap();
         let pages = build_pages(&blocks, fonts).unwrap();
         assert!(pages.len() > 1, "expected several pages, got {}", pages.len());
     }
@@ -1234,7 +1307,7 @@ mod tests {
         for i in 0..80 {
             src.push_str(&format!("| 行 {i} | a |\n"));
         }
-        let (blocks, _) = parse_markdown(&src);
+        let (blocks, _) = parse_markdown(&src).unwrap();
         let pages = build_pages(&blocks, fonts).unwrap();
         assert!(pages.len() > 1);
         for page in &pages {
