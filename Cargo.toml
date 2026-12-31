@@ -22,3 +22,6 @@ tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process",
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 resvg = "0.51.0"
+krilla = "0.8"
+pulldown-cmark = "0.13.6"
+ttf-parser = "0.25.1"

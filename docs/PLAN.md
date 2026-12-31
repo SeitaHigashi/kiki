@@ -8,7 +8,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `read_chat`: unread messages of this channel, burst-grouped. Run once by code at turn start and embedded in the turn message; the model calls it only for messages that arrive later. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
-  - `send_message`: 2000-char split with code fences kept balanced; optional embed; tables and `image_svg` are sent as PNGs (revision 2026-12-31); with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
+  - `send_message`: 2000-char split with code fences kept balanced; optional embed; tables and `image_svg` are sent as PNGs and `pdf_markdown` as an A4 PDF (revision 2026-12-31); attachments in one message are capped at 10 files / 10 MiB; with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `create_poll`, `read_poll`: native Discord polls (2-10 answers, 1-768 h, optional multi-select); read back votes and whether it closed.
   - `start_thread`, `message_thread`, `read_thread`: heavy work runs as a job in a Discord thread and reports back (see the 2026-12-31 revision); threads kiki created are allowed channels.
@@ -460,3 +460,15 @@ Switching models on llama-swap swaps them in and out of the one GPU. Not tried o
 
 Asked by Seita. `THREAD_REASONING_EFFORT` sets the effort of threads that were not asked for one (job and later
 ticks), with the same model. It is sent as is, so a value the server rejects fails the job. The channel is unchanged.
+
+## Revision 2026-12-31: Markdown documents as PDF
+
+Asked by Seita, after the image feature. `send_message` takes `pdf_markdown` and attaches the rendered
+document as `document.pdf`. `render/pdf.rs` parses Markdown (pulldown-cmark) into blocks, lays them out
+on A4 pages (margins, headings, paragraphs, lists, quotes, code blocks, GFM tables whose header row
+repeats on each page, rules, page numbers) and writes the PDF with krilla, which embeds subsetted fonts
+from `KIKI_FONTS` (IPA Gothic and Noto Color Emoji, so text stays selectable and Japanese/emoji display
+without the fonts installed). Bold is faked with a stroke; italic is upright (no italic face). Limits:
+100 KiB input, 40 pages; attachments per message 10 files / 10 MiB. Checked by offline unit tests, a sample
+rendered and inspected with poppler (`pdfinfo`, `pdftotext`, `pdffonts`, `pdftoppm`), and a dry-run fixture
+(`dryrun-pdf`) against the real LLM, which called `send_message` with `pdf_markdown`. Not tried on live Discord.

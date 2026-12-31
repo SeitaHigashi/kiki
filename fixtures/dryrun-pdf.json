@@ -1,0 +1,7 @@
+{
+  "channel_id": 100,
+  "messages": [
+    {"id": 1, "author_id": 7, "author": "alice", "mentions_me": true, "at_s": 0,
+     "content": "<@999> 来週の打ち合わせ用に、議題が3つと担当者の表を入れた資料をPDFで作って送ってくれる？"}
+  ]
+}

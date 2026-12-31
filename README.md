@@ -133,6 +133,16 @@ copying, and takes `image_svg` for anything else (diagrams, charts, formulas). F
 `KIKI_FONTS` (`:`-separated files, set by the flake); without it the system fonts are used.
 `edit_message` does not draw.
 
+## PDF
+
+`send_message` takes `pdf_markdown` and attaches a Markdown document as an A4 PDF (`document.pdf`),
+for reports, guides and handouts: headings, paragraphs, lists, quotes, code blocks, tables (the
+header row repeats on each page) and page numbers, in a light print-friendly layout. Input is limited
+to 100 KiB and 40 pages. Fonts come from `KIKI_FONTS` and are embedded as subsets. Bold is drawn
+heavier; the bundled font has no italic face, so italic text is upright. Attachments in one message
+stay within Discord's 10 files / 10 MiB; an embed cannot be combined with a table, `image_svg` or
+`pdf_markdown`.
+
 ## Slash commands
 
 Thin wrappers over the existing tools, for people who want to check or fix something without
@@ -243,7 +253,7 @@ This seeds the messages from the fixture, runs one turn against the configured L
 prints the tool calls. Nothing is sent to Discord. There is one fixture per behaviour:
 mention, celebration, smalltalk, burst, followup, xchan-isolation, xchan-reference,
 reaction-question, mention-bare, mention-unanswerable, name-address, schedule-remind and
-schedule-weekly, plus the sandbox, web and memory-save/recall/forget fixtures. After changing the prompt or a tool, run all of them and keep the outputs
+schedule-weekly, plus the sandbox, web, memory-save/recall/forget and pdf fixtures. After changing the prompt or a tool, run all of them and keep the outputs
 in `~/share/out/kiki/<timestamp>/`. A fixture may set `"now": "YYYY-MM-DD HH:MM"`
 (local time at `TZ_OFFSET_HOURS`) to pin the clock; otherwise the real time is used. The
 dry run also prints any schedules the turn stored. `"bot_name": "..."` sets the bot's
