@@ -81,10 +81,13 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     /// The LLM of `channel` when it is a thread with its own model or effort.
     pub(super) fn thread_llm(&self, channel: Option<u64>) -> Result<Option<Arc<dyn Llm>>> {
         let (Some(build), Some(ch)) = (&self.thread_llm, channel) else { return Ok(None) };
-        let Some(r) = self.db(|s| s.thread(ch))?.filter(|r| !r.model.is_empty() || !r.effort.is_empty()) else { return Ok(None) };
+        let Some(r) = self.db(|s| s.thread(ch))? else { return Ok(None) };
         // a model taken off the list since the thread got it is not asked for any more
         let model = Some(r.model.as_str()).filter(|m| self.thread_models.iter().any(|x| x == m));
-        let effort = Some(r.effort.as_str()).filter(|e| !e.is_empty());
+        let effort = Some(r.effort.as_str()).filter(|e| !e.is_empty()).or(self.thread_effort.as_deref());
+        if model.is_none() && effort.is_none() {
+            return Ok(None);
+        }
         build(model, effort).map(Some)
     }
 

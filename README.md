@@ -42,6 +42,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
+   - `THREAD_REASONING_EFFORT` (optional): the effort of threads not asked for one; empty uses the channel's.
    - `THREAD_MODELS` (optional): comma-separated models a thread may use instead of `LLM_MODEL`; see below.
    - `THREAD_HEAVY_AT` (optional, default `4`): the number of web, file or command calls in one turn from
      which the bot is told to hand the job to a thread. A guideline: no call is refused.

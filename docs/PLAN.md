@@ -450,3 +450,8 @@ Asked by Seita. `start_thread` and `message_thread` take an optional `effort` (n
 when `THREAD_MODELS` is set, a `model` from that list; main passes them only when someone asks. They are stored on
 the thread and used by its job and by later ticks in it. Voice calls and the channel keep their own settings.
 Switching models on llama-swap swaps them in and out of the one GPU. Not tried on the real LLM.
+
+## Revision 2026-12-31: default effort of threads
+
+Asked by Seita. `THREAD_REASONING_EFFORT` sets the effort of threads that were not asked for one (job and later
+ticks), with the same model. It is sent as is, so a value the server rejects fails the job. The channel is unchanged.
