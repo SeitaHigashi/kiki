@@ -1,4 +1,6 @@
-//! What Discord cannot show (tables, drawings) becomes a PNG.
+//! What Discord cannot show (tables, drawings) becomes a PNG; documents become a PDF.
+
+pub mod pdf;
 
 use std::sync::OnceLock;
 
@@ -15,21 +17,26 @@ const PAD: f32 = 10.0;
 /// A cell wider than this many half-width characters wraps.
 const WRAP: usize = 40;
 
+/// Font files from KIKI_FONTS (`:`-separated; the first is the default family), or system fonts.
+pub(crate) fn font_db() -> usvg::fontdb::Database {
+    let mut db = usvg::fontdb::Database::new();
+    match std::env::var("KIKI_FONTS").ok().or_else(|| option_env!("KIKI_FONTS").map(String::from)) {
+        Some(list) => {
+            for path in list.split(':') {
+                if let Err(e) = db.load_font_file(path) {
+                    tracing::warn!(path, error = %e, "font not loaded");
+                }
+            }
+        }
+        None => db.load_system_fonts(),
+    }
+    db
+}
+
 fn fonts() -> &'static usvg::FontdbResolver {
     static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
     FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        // KIKI_FONTS: font files, `:`-separated; the first is the default family.
-        match std::env::var("KIKI_FONTS").ok().or_else(|| option_env!("KIKI_FONTS").map(String::from)) {
-            Some(list) => {
-                for path in list.split(':') {
-                    if let Err(e) = db.load_font_file(path) {
-                        tracing::warn!(path, error = %e, "font not loaded");
-                    }
-                }
-            }
-            None => db.load_system_fonts(),
-        }
+        let mut db = font_db();
         let first = db.faces().next().and_then(|f| f.families.first().map(|f| f.0.clone()));
         if let Some(name) = first {
             // whatever family a drawing asks for, text comes out

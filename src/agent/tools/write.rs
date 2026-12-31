@@ -10,14 +10,16 @@ use gotoku::Llm;
 use crate::split::split_message;
 
 const DISCORD_MAX_CHARS: usize = 2000;
+const MAX_FILES: usize = 10;
+const MAX_UPLOAD_BYTES: usize = 10 << 20;
 // Discord poll limits; serenity 0.12.5 enforces none of them (only clamps the duration to 768 h).
 const POLL_QUESTION_CHARS: usize = 300;
 const POLL_ANSWER_CHARS: usize = 55;
 
 /// One PNG per table, and their Markdown for copying.
-fn draw(tables: &[Table]) -> Result<Vec<(String, Vec<u8>)>> {
-    // Discord takes 10 attachments; leave room for tables.md and image_svg
-    if tables.len() > 8 {
+fn draw(tables: &[Table], max: usize) -> Result<Vec<(String, Vec<u8>)>> {
+    // Discord takes 10 attachments; leave room for tables.md and the other attachments
+    if tables.len() > max {
         bail!("too many tables");
     }
     let mut files = Vec::new();
@@ -36,12 +38,13 @@ pub(super) fn has_attach_path(args: &Value) -> bool {
 pub(super) fn schemas(attach: bool) -> Vec<Value> {
     let mut send = tool(
             "send_message",
-            "Post a message (markdown, ``` code blocks; tables become images; draw what else Discord cannot show in image_svg) in this turn's channel only; you cannot post to other channels. Optionally reply to a message and attach an embed.",
+            "Post a message (markdown, ``` code blocks; tables become images; draw what else Discord cannot show in image_svg; send a full document as pdf_markdown) in this turn's channel only; you cannot post to other channels. Optionally reply to a message and attach an embed.",
             json!({
                 "channel_id": id("channel id"),
                 "content": {"type": "string"},
                 "reply_to": id("optional message id to reply to"),
                 "image_svg": {"type": "string", "description": "optional SVG with width and height, attached as a PNG image; for diagrams, charts, formulas, layouts"},
+                "pdf_markdown": {"type": "string", "description": "optional Markdown document rendered as an A4 PDF attachment (headings, lists, tables, code blocks, page numbers); for reports, guides and handouts"},
                 "embed": {"type": "object", "properties": {
                     "title": {"type": "string"}, "description": {"type": "string"}, "color": {"type": "integer"}}},
             }),
@@ -97,11 +100,12 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             Some(e) => Some(serde_json::from_value(e.clone()).map_err(|e| anyhow!("invalid embed: {e}"))?),
         };
         let svg = args["image_svg"].as_str().filter(|s| !s.trim().is_empty());
-        if content.trim().is_empty() && embed.is_none() && svg.is_none() {
+        let pdf_md = args["pdf_markdown"].as_str().filter(|s| !s.trim().is_empty());
+        if content.trim().is_empty() && embed.is_none() && svg.is_none() && pdf_md.is_none() {
             bail!("content is empty");
         }
-        if embed.is_some() && (svg.is_some() || !take_tables(content).1.is_empty()) {
-            bail!("an embed cannot go with a table or image_svg");
+        if embed.is_some() && (svg.is_some() || pdf_md.is_some() || !take_tables(content).1.is_empty()) {
+            bail!("an embed cannot go with a table, image_svg or pdf_markdown");
         }
         if has_attach_path(args) && (embed.is_some() || content.chars().count() > DISCORD_MAX_CHARS) {
             bail!("with attach_path, content must be at most {DISCORD_MAX_CHARS} characters and no embed");
@@ -116,8 +120,9 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         // a table that cannot be drawn is sent as the text it was
         let (text, tables) = take_tables(content);
         let mut text = if attached { content.to_string() } else { text };
+        let reserved = attached as usize + svg.is_some() as usize + pdf_md.is_some() as usize;
         if !attached && !tables.is_empty() {
-            match draw(&tables) {
+            match draw(&tables, 9usize.saturating_sub(reserved)) {
                 Ok(drawn) => files.extend(drawn),
                 Err(e) => {
                     tracing::warn!(error = %e, "table not drawn");
@@ -127,6 +132,15 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         }
         if let Some(svg) = svg {
             files.push(("image.png".to_string(), render::png(svg)?));
+        }
+        if let Some(markdown) = pdf_md {
+            files.push(("document.pdf".to_string(), render::pdf::pdf(markdown)?));
+        }
+        if files.len() > MAX_FILES {
+            bail!("too many attachments (max {MAX_FILES})");
+        }
+        if files.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_UPLOAD_BYTES {
+            bail!("attachments are too large (max {} MiB)", MAX_UPLOAD_BYTES >> 20);
         }
         let mut chunks = if attached { vec![text] } else { split_message(&text, DISCORD_MAX_CHARS) };
         if chunks.is_empty() {

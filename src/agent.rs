@@ -1329,6 +1329,24 @@ mod dispatch_tests {
     }
 
     #[tokio::test]
+    async fn send_message_attaches_pdf_document() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let args = json!({"channel_id": "10", "content": "", "pdf_markdown": "# 報告\n\n本文です。\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"});
+        assert_eq!(run(&mut a, &mut t, "send_message", &args.to_string()).await["ok"], true);
+        let files: Vec<_> = {
+            let calls = a.discord.calls.lock().unwrap();
+            calls.iter().filter_map(|c| match c {
+                Call::File { filename, data, .. } => Some((filename.clone(), data.starts_with("%PDF"))),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(files, [("document.pdf".to_string(), true)]);
+        let v = run(&mut a, &mut t, "send_message", &json!({"channel_id": 10, "content": "x", "embed": {"title": "T"}, "pdf_markdown": "# a"}).to_string()).await;
+        assert!(v["error"].as_str().unwrap().contains("embed cannot go"));
+    }
+
+    #[tokio::test]
     async fn send_message_enforces_allowlist_and_rate_limit() {
         let mut a = agent(vec![]);
         let mut t = turn(Mode::Tick);
@@ -2295,11 +2313,12 @@ mod memory_tests {
         run(&mut a, &mut t, "read_chat", json!({})).await;
         let v = run(&mut a, &mut t, "save_memory", json!({"content": "alice likes ほうじ茶", "expires_in_days": 2})).await;
         assert_eq!((v["ok"].clone(), v["confirmation_posted"].clone()), (json!(true), json!(true)), "{v}");
-        let calls = a.discord.calls.lock().unwrap();
-        let Call::Send { reply_to, embed: Some(e), .. } = &calls[0] else { panic!("{:?}", calls[0]) };
-        assert_eq!(*reply_to, Some(5));
-        assert_eq!(e.description.as_deref(), Some("📝 記憶 #1 (チャンネル, 期限 2026-12-03 (Thu) 14:03 (UTC+09:00))\n> alice likes ほうじ茶"));
-        drop(calls);
+        {
+            let calls = a.discord.calls.lock().unwrap();
+            let Call::Send { reply_to, embed: Some(e), .. } = &calls[0] else { panic!("{:?}", calls[0]) };
+            assert_eq!(*reply_to, Some(5));
+            assert_eq!(e.description.as_deref(), Some("📝 記憶 #1 (チャンネル, 期限 2026-12-03 (Thu) 14:03 (UTC+09:00))\n> alice likes ほうじ茶"));
+        }
         let m = &a.store.lock().unwrap().visible_memories(10, Some(1), NOW_MS).unwrap()[0];
         assert_eq!((m.created_by.as_str(), m.channel_id), ("user7 <@7>", Some(10)));
 

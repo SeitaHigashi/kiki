@@ -40,7 +40,7 @@
           src = ./.;
           # cargoHash (fetchCargoVendor) instead of cargoLock.lockFile: importCargoLock
           # fetches crates one by one and has hit sporadic crates.io 403s (see shirube).
-          cargoHash = "sha256-MFSbFqqrA7CrnEBAXyW5VXETr9gUOTERGoZyuTuzPpI=";
+          cargoHash = "sha256-HS6lXu6QPkRZFgqYKYCQJGuvBW3cYZCS9e/9SfJcSPg=";
           doCheck = true;
           # nixpkgs' cargoSetupHook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
           # rusqlite's `bundled` feature and links a system libsqlite3 we don't provide.
