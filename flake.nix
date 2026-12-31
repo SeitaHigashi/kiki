@@ -25,6 +25,8 @@
           paths = with pkgs; [ busybox ripgrep jq python3 curl socat cacert ];
         };
         sandboxEnv = {
+          # fonts of the images kiki draws (src/render.rs): Japanese text, then emoji
+          KIKI_FONTS = "${pkgs.ipafont}/share/fonts/truetype/ipag.ttf:${pkgs.noto-fonts-color-emoji}/share/fonts/noto/NotoColorEmoji.ttf";
           KIKI_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
           KIKI_SANDBOX_TOOLS = "${sandboxTools}";
           KIKI_SANDBOX_CLOSURE = "${pkgs.closureInfo { rootPaths = [ sandboxTools ]; }}/store-paths";
@@ -38,7 +40,7 @@
           src = ./.;
           # cargoHash (fetchCargoVendor) instead of cargoLock.lockFile: importCargoLock
           # fetches crates one by one and has hit sporadic crates.io 403s (see shirube).
-          cargoHash = "sha256-gJ+1W2TfV4jPzJa5z3ctGug9ZTS9eTRM9wOAs1vjto4=";
+          cargoHash = "sha256-MFSbFqqrA7CrnEBAXyW5VXETr9gUOTERGoZyuTuzPpI=";
           doCheck = true;
           # nixpkgs' cargoSetupHook exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which overrides
           # rusqlite's `bundled` feature and links a system libsqlite3 we don't provide.

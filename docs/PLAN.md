@@ -8,7 +8,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `read_chat`: unread messages of this channel, burst-grouped. Run once by code at turn start and embedded in the turn message; the model calls it only for messages that arrive later. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
-  - `send_message`: 2000-char split with code fences kept balanced; optional embed; with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
+  - `send_message`: 2000-char split with code fences kept balanced; optional embed; tables and `image_svg` are sent as PNGs (revision 2026-12-31); with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `create_poll`, `read_poll`: native Discord polls (2-10 answers, 1-768 h, optional multi-select); read back votes and whether it closed.
   - `create_thread`: public thread on a message of the current (non-thread) channel plus its first message; threads kiki created are allowed channels (see the threads revision).
@@ -423,3 +423,10 @@ Checked by test with fake tools; not tried on a real model.
 
 Seita: say nothing while looking something up, unless it looks like minutes. Both code prompts say so, and the
 spoken filler 「ちょっと調べるね。」 is gone. Not tried on a real model or call.
+
+## Revision 2026-12-31: what Discord cannot show goes as an image
+
+Seita saw a table arrive as raw `|` lines and asked for one feature covering anything Discord cannot express,
+not only tables. `render.rs` renders SVG to PNG (resvg, no browser). Tables are converted by code; for other
+things the model writes SVG in `send_message`'s `image_svg`. External `<image href>` is disabled so a drawing
+cannot read host files. Not tried on live Discord or a real model.
