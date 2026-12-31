@@ -8,7 +8,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `read_chat`: unread messages of this channel, burst-grouped. Run once by code at turn start and embedded in the turn message; the model calls it only for messages that arrive later. It also returns `context` (the last 10 handled messages, including the bot's own) and `reactions_to_you`.
   - `read_channel`: read-only view of another channel of the same server.
   - `read_history`: older messages fetched through the Discord API.
-  - `send_message`: 2000-char split with code fences kept balanced; optional embed; with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
+  - `send_message`: 2000-char split with code fences kept balanced; optional embed; tables and `image_svg` are sent as PNGs (revision 2026-12-31); with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `create_poll`, `read_poll`: native Discord polls (2-10 answers, 1-768 h, optional multi-select); read back votes and whether it closed.
   - `start_thread`, `message_thread`, `read_thread`: heavy work runs as a job in a Discord thread and reports back (see the 2026-12-31 revision); threads kiki created are allowed channels.
@@ -436,3 +436,10 @@ Asked by Seita, after irori-agent's Main and threads. `create_thread` is replace
   4th call's result carries one note; nothing is refused. Threads, DMs, voice calls and scheduled turns get neither.
 - `sleep` inside a thread now wakes (`wake_times` covers kiki's threads).
 - Not tried on the real LLM or live Discord: dry-run all fixtures and watch for threads started for light requests.
+
+## Revision 2026-12-31: what Discord cannot show goes as an image
+
+Seita saw a table arrive as raw `|` lines and asked for one feature covering anything Discord cannot express,
+not only tables. `render.rs` renders SVG to PNG (resvg, no browser). Tables are converted by code; for other
+things the model writes SVG in `send_message`'s `image_svg`. External `<image href>` is disabled so a drawing
+cannot read host files. Not tried on live Discord or a real model.

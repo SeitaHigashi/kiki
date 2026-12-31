@@ -23,6 +23,7 @@ Spec, history and backlog: `docs/PLAN.md`. Setup/operation: `README.md`.
 - `src/voice.rs`, `src/voice/audio.rs`: voice calls (Discord and audio only). An answer is `Agent::voice_turn`,
   a turn with `Mode::Voice` and `prompts/voice.md`; joining words to a running turn, cutting sentences and
   the speech API client are gotoku's `voice` and `speech`.
+- `src/render.rs`: Markdown tables and `image_svg` to PNG (resvg); fonts from `KIKI_FONTS`.
 - Tools: one group per file in `src/agent/tools/` (`read`, `write`, `schedule`, `control`),
   schema + handler together. The order the LLM sees is set in `tools/mod.rs::tool_schemas`.
 

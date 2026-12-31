@@ -117,6 +117,14 @@ allowlist; the egress test needs internet):
 nix develop -c cargo test sandbox -- --ignored --test-threads=1
 ```
 
+## Images
+
+Discord shows bold, headings, lists, quotes and code blocks, but not tables or drawings. `send_message`
+turns Markdown tables (outside code fences) into PNGs, with the Markdown attached as `tables.md` for
+copying, and takes `image_svg` for anything else (diagrams, charts, formulas). Fonts come from
+`KIKI_FONTS` (`:`-separated files, set by the flake); without it the system fonts are used.
+`edit_message` does not draw.
+
 ## Slash commands
 
 Thin wrappers over the existing tools, for people who want to check or fix something without
