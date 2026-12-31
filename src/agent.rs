@@ -23,7 +23,7 @@ use crate::timing::RateLimiter;
 mod background;
 mod patience;
 mod threads;
-pub use threads::{Finished, HEAVY_AT};
+pub use threads::{Finished, ThreadLlm, EFFORTS, HEAVY_AT};
 pub use patience::Patience;
 mod tools;
 use tools::{tool_schemas, CONTEXT_MAX_AGE_MS, SANDBOX_PROMPT};
@@ -262,12 +262,16 @@ pub struct Agent<L, D> {
     pub jobs: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     /// Work calls in one turn from which main is told to use a thread (THREAD_HEAVY_AT).
     pub heavy_at: usize,
+    /// Models main may give a thread besides the default (THREAD_MODELS).
+    pub thread_models: Vec<String>,
+    /// How a thread's own model or effort is run; None: every turn uses `llm`.
+    pub thread_llm: Option<ThreadLlm>,
     limiter: Arc<Mutex<RateLimiter>>,
 }
 
 impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, limiter: Arc::default() }
+        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, thread_models: Vec::new(), thread_llm: None, limiter: Arc::default() }
     }
 
     /// Another handle on the same agent, for a call that runs on its own.
@@ -286,6 +290,8 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             code_mode: self.code_mode,
             jobs: self.jobs.clone(),
             heavy_at: self.heavy_at,
+            thread_models: self.thread_models.clone(),
+            thread_llm: self.thread_llm.clone(),
         }
     }
 
@@ -523,6 +529,8 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         };
         if !main {
             schemas.retain(|s| !tools::THREAD_TOOLS.iter().any(|n| s["function"]["name"] == *n));
+        } else {
+            tools::offer_llm(&mut schemas, &self.thread_models);
         }
         if t.code {
             tools::for_code_mode(&mut schemas);
@@ -554,7 +562,10 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             done_tool: voice.is_none(),
             ..Default::default()
         };
-        let llm = Arc::clone(&self.llm);
+        let llm: Arc<dyn Llm> = match self.thread_llm(t.channel)? {
+            Some(own) => own,
+            None => Arc::clone(&self.llm) as Arc<dyn Llm>,
+        };
         let turn = Arc::new(tokio::sync::Mutex::new(t));
         let mut watch = Watch { turn: Arc::clone(&turn), discord: Arc::clone(&self.discord), store: Arc::clone(&self.store), log, work: work.clone() };
         let mut ctx = Ctx { agent: self, turn };
@@ -1396,6 +1407,33 @@ mod dispatch_tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         a.jobs = Some(tx);
         rx
+    }
+
+    #[tokio::test]
+    async fn thread_runs_with_the_model_and_effort_it_was_given() {
+        let mut a = agent(vec![]);
+        let _rx = jobs(&mut a);
+        a.thread_models = vec!["big".into()];
+        let built = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&built);
+        a.thread_llm = Some(Arc::new(move |m: Option<&str>, e: Option<&str>| {
+            seen.lock().unwrap().push((m.map(String::from), e.map(String::from)));
+            Ok(Arc::new(ScriptedLlm::new(vec![])) as Arc<dyn Llm>)
+        }));
+        let mut t = turn(Mode::Tick);
+        let args = r#"{"channel_id":10,"message_id":"5","title":"t","task":"x","model":"nope"}"#;
+        assert!(err(&run(&mut a, &mut t, "start_thread", args).await).contains("choose from: big"));
+        let args = r#"{"channel_id":10,"message_id":"5","title":"t","task":"x","model":"big","effort":"high"}"#;
+        assert!(err(&run(&mut a, &mut t, "start_thread", args).await).contains("unknown effort"));
+        assert!(a.discord.calls.lock().unwrap().is_empty()); // refused before the thread is made
+        let args = r#"{"channel_id":10,"message_id":"5","title":"t","task":"x","model":"big"}"#;
+        assert_eq!(run(&mut a, &mut t, "start_thread", args).await["ok"], json!(true));
+        assert!(a.thread_llm(Some(10)).unwrap().is_none()); // the channel keeps the default
+        assert!(a.thread_llm(Some(7777)).unwrap().is_some());
+        run(&mut a, &mut t, "message_thread", r#"{"id":"7777","text":"more","effort":"low"}"#).await;
+        a.thread_llm(Some(7777)).unwrap();
+        let big = Some("big".to_string());
+        assert_eq!(*built.lock().unwrap(), [(big.clone(), None), (big, Some("low".to_string()))]);
     }
 
     #[tokio::test]

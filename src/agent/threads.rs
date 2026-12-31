@@ -15,6 +15,10 @@ use crate::store::ThreadRow;
 pub const HEAVY_AT: usize = 4;
 /// Steps of a job; a tick has fewer.
 const JOB_STEPS: usize = 30;
+/// Reasoning efforts a thread may be given; the local model's template rejects "high".
+pub const EFFORTS: [&str; 4] = ["none", "low", "medium", "xhigh"];
+/// Builds the LLM of a thread with its own model and/or effort; `None` is the default one.
+pub type ThreadLlm = Arc<dyn Fn(Option<&str>, Option<&str>) -> Result<Arc<dyn Llm>> + Send + Sync>;
 /// Threads listed in a turn of main, and chars of each report there (read_thread has the rest).
 const LISTED: usize = 5;
 const REPORT_IN_PROMPT: usize = 400;
@@ -74,6 +78,16 @@ pub struct Finished {
 }
 
 impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
+    /// The LLM of `channel` when it is a thread with its own model or effort.
+    pub(super) fn thread_llm(&self, channel: Option<u64>) -> Result<Option<Arc<dyn Llm>>> {
+        let (Some(build), Some(ch)) = (&self.thread_llm, channel) else { return Ok(None) };
+        let Some(r) = self.db(|s| s.thread(ch))?.filter(|r| !r.model.is_empty() || !r.effort.is_empty()) else { return Ok(None) };
+        // a model taken off the list since the thread got it is not asked for any more
+        let model = Some(r.model.as_str()).filter(|m| self.thread_models.iter().any(|x| x == m));
+        let effort = Some(r.effort.as_str()).filter(|e| !e.is_empty());
+        build(model, effort).map(Some)
+    }
+
     /// A tick of the channel's chat, not of a thread, a DM or a scheduled or report turn: it has somewhere to
     /// hand work to.
     pub(super) fn may_hand_over(&self, t: &Turn) -> bool {

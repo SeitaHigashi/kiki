@@ -42,6 +42,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
+   - `THREAD_MODELS` (optional): comma-separated models a thread may use instead of `LLM_MODEL`; see below.
    - `THREAD_HEAVY_AT` (optional, default `4`): the number of web, file or command calls in one turn from
      which the bot is told to hand the job to a thread. A guideline: no call is refused.
    - `CODE_MODE` (optional, default `0`): `1` turns on code mode. The model calls `send_message`,
@@ -60,6 +61,11 @@ In a server channel, the bot answers light requests itself and hands heavy ones 
 The job runs there next to the channel's chat, one job at a time, and posts its result in the thread. When it
 finishes, the channel's chat receives the report and tells the channel in a line or two. `message_thread` and
 `read_thread` follow a thread up. A restart marks unfinished jobs as failed. DMs have no threads.
+
+A thread can have its own reasoning effort and model: ask in words when handing work over ("do this in a thread
+with effort medium"), or later for an existing thread (it applies from its next job). Models to choose from are
+listed in `THREAD_MODELS` (served by the same `LLM_BASE_URL`); without it only the effort can be chosen. The
+thread keeps the setting, also for later messages written in it. The channel itself is unaffected.
 
 ## Run
 

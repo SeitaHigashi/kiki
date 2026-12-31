@@ -443,3 +443,10 @@ Seita saw a table arrive as raw `|` lines and asked for one feature covering any
 not only tables. `render.rs` renders SVG to PNG (resvg, no browser). Tables are converted by code; for other
 things the model writes SVG in `send_message`'s `image_svg`. External `<image href>` is disabled so a drawing
 cannot read host files. Not tried on live Discord or a real model.
+
+## Revision 2026-12-31: model and effort per thread
+
+Asked by Seita. `start_thread` and `message_thread` take an optional `effort` (none | low | medium | xhigh) and,
+when `THREAD_MODELS` is set, a `model` from that list; main passes them only when someone asks. They are stored on
+the thread and used by its job and by later ticks in it. Voice calls and the channel keep their own settings.
+Switching models on llama-swap swaps them in and out of the one GPU. Not tried on the real LLM.
