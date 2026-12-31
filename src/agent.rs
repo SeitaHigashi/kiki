@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use gotoku::later::Table;
 use gotoku::voice::{push_words, Voice};
-use gotoku::{Hooks, Llm, LoopConfig, Message, Outcome, Output, Tool, ToolCall, Toolbox};
+use gotoku::{llm::ImageUrl, Hooks, Llm, LoopConfig, Message, Outcome, Output, Part, Tool, ToolCall, Toolbox};
 #[cfg(test)]
 use gotoku::{llm::FunctionCall, Delta, EndReason, Reply};
 use crate::store::{spoken_id, Msg, Schedule, Store, SPOKEN};
@@ -46,6 +46,23 @@ const REFLECT_AFTER_MESSAGES: usize = 10;
 const MENTION_REFUSAL: &str = "you were mentioned: reply or react before ending";
 const SCHEDULE_REFUSAL: &str = "this is a scheduled task: post the result with send_message before ending";
 const RESEARCH_REFUSAL: &str = "you looked something up: post what you found (or that you could not find it) with send_message before ending";
+
+const MAX_IMAGES: usize = 4;
+
+/// URLs of the last `max` image attachments in `text`. Scans for `[attachment: name (image/png, N bytes) URL]`
+/// anywhere, not per line: the chat reaches the prompt as `read_chat`'s JSON, where newlines are escaped.
+fn image_urls(text: &str, max: usize) -> Vec<String> {
+    let all: Vec<&str> = text
+        .split("[attachment: ")
+        .skip(1)
+        .filter_map(|c| c.split(']').next())
+        .filter(|c| c.contains(" (image/"))
+        .filter_map(|c| c.rsplit(' ').next())
+        .filter(|u| u.starts_with("https://"))
+        .collect();
+    all[all.len().saturating_sub(max)..].iter().map(|u| u.to_string()).collect()
+}
+
 const LATE_AFTER_MS: i64 = 60_000;
 /// Appended to the system prompt in code mode.
 const CODE_PROMPT: &str = "\n# Tools in this turn\n\
@@ -258,6 +275,8 @@ pub struct Agent<L, D> {
     pub log_channels: Vec<u64>,
     /// Ticks and voice calls use code mode (CODE_MODE): tools are functions inside run_code. Off by default.
     pub code_mode: bool,
+    /// Send image attachments as `image_url` parts (LLM_VISION=1); needs a vision model that can fetch the URL.
+    pub vision: bool,
     /// Where new thread jobs go (the thread's id); None hides the thread tools.
     pub jobs: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     /// Work calls in one turn from which main is told to use a thread (THREAD_HEAVY_AT).
@@ -273,7 +292,7 @@ pub struct Agent<L, D> {
 
 impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, thread_models: Vec::new(), thread_llm: None, thread_effort: None, limiter: Arc::default() }
+        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, vision: false, jobs: None, heavy_at: threads::HEAVY_AT, thread_models: Vec::new(), thread_llm: None, thread_effort: None, limiter: Arc::default() }
     }
 
     /// Another handle on the same agent, for a call that runs on its own.
@@ -290,6 +309,7 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             max_steps: self.max_steps,
             tz_offset_h: self.tz_offset_h,
             code_mode: self.code_mode,
+            vision: self.vision,
             jobs: self.jobs.clone(),
             heavy_at: self.heavy_at,
             thread_models: self.thread_models.clone(),
@@ -486,12 +506,26 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         out
     }
 
+    /// The turn's user message: plain text, plus `image_url` parts for the newest image attachments
+    /// when `vision` is on. The URLs come from the `[attachment: ...]` lines already in `user`
+    /// (recent chat only), so the provider fetches them; no download or schema change here.
+    fn user_message(&self, user: String) -> Message {
+        let urls = if self.vision { image_urls(&user, MAX_IMAGES) } else { Vec::new() };
+        if urls.is_empty() {
+            return Message::new("user", &user);
+        }
+        let mut parts = vec![Part::Text { text: user }];
+        parts.extend(urls.into_iter().map(|url| Part::ImageUrl { image_url: ImageUrl { url } }));
+        Message::with_parts("user", parts)
+    }
+
     /// Runs gotoku's loop (LLM <-> tools) until the model stops calling tools, calls done/ignore, or max_steps.
     pub async fn run_loop(&mut self, t: Turn, system: String, user: String) -> Result<Outcome> {
         if let Some((ch, log)) = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?))) {
             self.post_context(ch, log, t.now_ms, &system, &user).await;
         }
-        let mut msgs = vec![Message::new("system", system), Message::new("user", user)];
+        let user_msg = self.user_message(user);
+        let mut msgs = vec![Message::new("system", system), user_msg];
         let (channel, work) = (t.channel, background::Work::default());
         let mut out = self.run_msgs(t, &mut msgs, None, &work).await.map(Option::unwrap_or_default);
         if let Some(ch) = channel {
@@ -1007,6 +1041,24 @@ mod dispatch_tests {
     use serde_json::json;
 
     const NOW_MS: i64 = 1_000_000;
+    #[test]
+    fn image_attachments_become_image_parts_only_with_vision() {
+        let chat = "a: hi\n[attachment: a b.png (image/png, 3 bytes) https://cdn.example/a.png?ex=1]\n\
+                    [attachment: log.txt (text/plain, 2 bytes) https://cdn.example/log.txt]\n\
+                    [attachment: c.jpg (image/jpeg, 3 bytes) https://cdn.example/c.jpg]";
+        assert_eq!(image_urls(chat, 4), ["https://cdn.example/a.png?ex=1", "https://cdn.example/c.jpg"]);
+        assert_eq!(image_urls(chat, 1), ["https://cdn.example/c.jpg"]);
+        let json = serde_json::to_string(&json!({"content": chat})).unwrap();
+        assert_eq!(image_urls(&json, 4), ["https://cdn.example/a.png?ex=1", "https://cdn.example/c.jpg"], "read_chat JSON has escaped newlines");
+        let mut a = agent(vec![]);
+        assert_eq!(a.user_message(chat.into()).text(), chat);
+        assert!(matches!(a.user_message(chat.into()).content, Some(gotoku::Content::Text(_))));
+        a.vision = true;
+        let Some(gotoku::Content::Parts(p)) = a.user_message(chat.into()).content else { panic!("no parts") };
+        assert_eq!(p.len(), 3);
+        assert!(matches!(&p[2], Part::ImageUrl { image_url } if image_url.url == "https://cdn.example/c.jpg"));
+    }
+
 
     fn turn(mode: Mode) -> Turn {
         Turn::new(mode, Some(10), Instant::now(), NOW_MS)

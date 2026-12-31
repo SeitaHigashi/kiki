@@ -348,6 +348,11 @@ as `context-<channel>-<now_ms>.md` (new `DiscordOut::send_file`), before the fir
 - New behaviour from the loop: broken JSON arguments, near-miss tool names and calls written as text are repaired; arguments are checked against the schema before a tool runs (a missing required one is an error for the model, so `ignore` needs `reason` and `done` needs `idle_thought`); the third identical call in a row is not run.
 - The log channel also shows calls the loop refused. Posts now go out together after each round of calls instead of after each call.
 
+## Revision 2026-12-24: image attachments (LLM_VISION)
+
+- With `LLM_VISION=1`, `Agent::user_message` adds an `image_url` part for each of the newest 4 `[attachment: ... (image/...) URL]` lines in the turn's initial context. The URL is passed as is (no download, no schema change); the provider fetches it. Context is at most 3 h old (plus unread), inside the Discord CDN signature lifetime (~24 h).
+- Default off: the local bonsai model has no vision. Images read later with `read_chat` mid-turn stay text lines. Measured 2026-12-24 with `fixtures/dryrun-image.json` (a photo whose URL gives no hint) on OpenRouter: without `LLM_VISION` the bot says it cannot see the image (both models); with it, `meta/muse-ember-1.1:floor` names the black-backed jackal and `anthropic/claude-haiku-4.5` a coyote. The chat reaches the prompt as `read_chat`'s JSON (newlines escaped), so the URLs are scanned for, not read per line.
+
 ## Revision 2026-12-26: voice calls
 
 - `/voice join` | `leave` (`src/voice.rs`): kiki joins the voice channel of a user in `VOICE_USERS` and talks. Off without `VOICE_USERS`: no command, no extra gateway intents (`GUILDS`, `GUILD_VOICE_STATES` are added only with voice), same prompts and tools as before. Broken voice settings turn only voice off.

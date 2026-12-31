@@ -674,6 +674,7 @@ async fn run_bot() -> Result<()> {
     agent.sandbox = sandbox;
     agent.code_mode = code_mode_from_env();
     agent.log_channels = log_channels;
+    agent.vision = env_or("LLM_VISION", "0") == "1";
     let stopped = agent.store.lock().unwrap().fail_unfinished_threads()?;
     if stopped > 0 {
         tracing::warn!(stopped, "thread jobs lost in the last stop are marked failed");
@@ -895,6 +896,7 @@ async fn dry_run(path: &str) -> Result<()> {
     seed_memories(&fx, &store.lock().unwrap(), target, &allowed, tz, now_ms)?;
     let mut agent = Agent::new(llm_from_env()?, LogOut::default(), store.clone(), allowed);
     agent.tz_offset_h = tz;
+    agent.vision = env_or("LLM_VISION", "0") == "1";
     agent.web = Some(web_from_env()?);
     let ws = match &fx.workspace {
         Some(files) => {

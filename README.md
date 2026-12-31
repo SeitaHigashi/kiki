@@ -37,6 +37,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
    - `LLM_API_KEY` (optional): sent as `Authorization: Bearer`; not needed for local llama-swap.
    - `LLM_REASONING_EFFORT`: `none` (default) | `low` | `medium` | `xhigh`.
    - `LLM_TOOL_CHOICE`: `required` (default; every step must call a tool) | `auto`.
+   - `LLM_VISION`: `1` sends the newest (max 4) image attachments of the turn context as `image_url` parts (the provider fetches the Discord CDN URL). Default `0`; needs a vision model, e.g. via OpenRouter.
    - `DB_PATH`: the SQLite file, created if missing.
    - `TZ_OFFSET_HOURS`: local time zone as a fixed UTC offset in hours (default `9`, JST;
      no DST). Used for the current time shown to the model and for schedule times.
