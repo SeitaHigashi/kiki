@@ -472,3 +472,5 @@ without the fonts installed). Bold is faked with a stroke; italic is upright (no
 100 KiB input, 40 pages; attachments per message 10 files / 10 MiB. Checked by offline unit tests, a sample
 rendered and inspected with poppler (`pdfinfo`, `pdftotext`, `pdffonts`, `pdftoppm`), and a dry-run fixture
 (`dryrun-pdf`) against the real LLM, which called `send_message` with `pdf_markdown`. Not tried on live Discord.
+Markdown nested deeper than 50 levels is refused (it would overflow the stack), and HTML other than
+comments and `<br>` is printed as text.
