@@ -214,6 +214,9 @@ pub struct ThreadRow {
     pub title: String,
     pub state: String,
     pub report: String,
+    /// The LLM model and reasoning effort asked for this thread; empty: the default.
+    pub model: String,
+    pub effort: String,
 }
 
 impl ThreadRow {
@@ -243,7 +246,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         // columns of thread jobs, added to tables made before them (fails when already there)
-        for column in ["title TEXT", "state TEXT", "report TEXT"] {
+        for column in ["title TEXT", "state TEXT", "report TEXT", "model TEXT", "effort TEXT"] {
             let _ = conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), []);
         }
         Ok(Self { conn })
@@ -373,6 +376,15 @@ impl Store {
         Ok(())
     }
 
+    /// `None` keeps what the thread has.
+    pub fn set_thread_llm(&self, id: u64, model: Option<&str>, effort: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET model = COALESCE(?2, model), effort = COALESCE(?3, effort) WHERE id = ?1",
+            params![id as i64, model, effort],
+        )?;
+        Ok(())
+    }
+
     /// An empty report keeps the earlier one.
     pub fn set_thread_state(&self, id: u64, state: &str, report: &str) -> rusqlite::Result<()> {
         self.conn.execute(
@@ -393,11 +405,11 @@ impl Store {
 
     fn select_threads(&self, filter: &str, id: u64, limit: usize) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut q = self.conn.prepare(&format!(
-            "SELECT id, parent_id, COALESCE(title, ''), COALESCE(state, ''), COALESCE(report, '') FROM threads
+            "SELECT id, parent_id, COALESCE(title, ''), COALESCE(state, ''), COALESCE(report, ''), COALESCE(model, ''), COALESCE(effort, '') FROM threads
              WHERE {filter} ORDER BY created_at DESC, id DESC LIMIT {limit}"
         ))?;
         let rows = q.query_map(params![id as i64], |r| {
-            Ok(ThreadRow { id: r.get::<_, i64>(0)? as u64, parent: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)?, report: r.get(4)? })
+            Ok(ThreadRow { id: r.get::<_, i64>(0)? as u64, parent: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)?, report: r.get(4)?, model: r.get(5)?, effort: r.get(6)? })
         })?;
         rows.collect()
     }

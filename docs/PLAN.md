@@ -436,3 +436,10 @@ Asked by Seita, after irori-agent's Main and threads. `create_thread` is replace
   4th call's result carries one note; nothing is refused. Threads, DMs, voice calls and scheduled turns get neither.
 - `sleep` inside a thread now wakes (`wake_times` covers kiki's threads).
 - Not tried on the real LLM or live Discord: dry-run all fixtures and watch for threads started for light requests.
+
+## Revision 2026-12-31: model and effort per thread
+
+Asked by Seita. `start_thread` and `message_thread` take an optional `effort` (none | low | medium | xhigh) and,
+when `THREAD_MODELS` is set, a `model` from that list; main passes them only when someone asks. They are stored on
+the thread and used by its job and by later ticks in it. Voice calls and the channel keep their own settings.
+Switching models on llama-swap swaps them in and out of the one GPU. Not tried on the real LLM.

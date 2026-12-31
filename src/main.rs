@@ -54,6 +54,23 @@ fn llm_from_env() -> Result<OpenAiLlm> {
     Ok(llm)
 }
 
+/// THREAD_MODELS: comma-separated models a thread may be given besides LLM_MODEL.
+fn thread_models_from_env() -> Vec<String> {
+    env_or("THREAD_MODELS", "").split(',').map(str::trim).filter(|m| !m.is_empty()).map(String::from).collect()
+}
+
+/// The LLM of a thread: the one from the env, with the thread's own model and effort.
+fn thread_llm(model: Option<&str>, effort: Option<&str>) -> Result<Arc<dyn Llm>> {
+    let mut llm = llm_from_env()?;
+    if let Some(m) = model {
+        llm.model = m.into();
+    }
+    if let Some(e) = effort {
+        llm.reasoning_effort = Some(e.into());
+    }
+    Ok(Arc::new(llm))
+}
+
 /// web_fetch is always on; web_search needs BRAVE_API_KEY.
 fn web_from_env() -> Result<Web> {
     Web::new(std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.is_empty()))
@@ -661,6 +678,8 @@ async fn run_bot() -> Result<()> {
     let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();
     agent.jobs = Some(job_tx);
     agent.heavy_at = heavy_at_from_env()?;
+    agent.thread_models = thread_models_from_env();
+    agent.thread_llm = Some(Arc::new(thread_llm));
     tokio::spawn(run_jobs(agent.fork(), job_rx, report_tx));
     tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx, report_rx));
     client.start().await?;
@@ -889,6 +908,7 @@ async fn dry_run(path: &str) -> Result<()> {
     agent.code_mode = code_mode_from_env();
     let (job_tx, _jobs) = tokio::sync::mpsc::unbounded_channel();
     agent.jobs = Some(job_tx);
+    agent.thread_models = thread_models_from_env();
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
