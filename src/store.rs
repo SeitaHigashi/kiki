@@ -203,6 +203,26 @@ fn msg_from_row(r: &Row) -> rusqlite::Result<Msg> {
     })
 }
 
+/// Starts the stored text of what the channel's chat (main) wrote to one of its threads.
+pub const FROM_MAIN: &str = "[from main] ";
+
+/// A thread kiki made. `state`: queued | working | done | failed, or empty for one without a job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRow {
+    pub id: u64,
+    pub parent: u64,
+    pub title: String,
+    pub state: String,
+    pub report: String,
+}
+
+impl ThreadRow {
+    /// A job is waiting or running: it, not the ticks, reads the thread.
+    pub fn busy(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "working")
+    }
+}
+
 /// Starts the stored text of what was said in a voice call (`messages` and `bot_messages`).
 pub const SPOKEN: &str = "🔊 ";
 
@@ -222,6 +242,10 @@ impl Store {
     pub fn open(path: &str) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // columns of thread jobs, added to tables made before them (fails when already there)
+        for column in ["title TEXT", "state TEXT", "report TEXT"] {
+            let _ = conn.execute(&format!("ALTER TABLE threads ADD COLUMN {column}"), []);
+        }
         Ok(Self { conn })
     }
 
@@ -338,6 +362,56 @@ impl Store {
             .query_row("SELECT parent_id FROM threads WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
             .optional()
             .map(|p| p.map(|p| p as u64))
+    }
+
+    /// Names a thread's job and marks it waiting to run; a running one stays running.
+    pub fn queue_thread(&self, id: u64, title: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET state = CASE WHEN state = 'working' THEN state ELSE 'queued' END, title = COALESCE(?2, title) WHERE id = ?1",
+            params![id as i64, title],
+        )?;
+        Ok(())
+    }
+
+    /// An empty report keeps the earlier one.
+    pub fn set_thread_state(&self, id: u64, state: &str, report: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET state = ?2, report = CASE WHEN ?3 = '' THEN report ELSE ?3 END WHERE id = ?1",
+            params![id as i64, state, report],
+        )?;
+        Ok(())
+    }
+
+    pub fn thread(&self, id: u64) -> rusqlite::Result<Option<ThreadRow>> {
+        Ok(self.select_threads("id = ?1", id, 1)?.pop())
+    }
+
+    /// The threads of `parent`, newest first.
+    pub fn threads_of(&self, parent: u64, limit: usize) -> rusqlite::Result<Vec<ThreadRow>> {
+        self.select_threads("parent_id = ?1", parent, limit)
+    }
+
+    fn select_threads(&self, filter: &str, id: u64, limit: usize) -> rusqlite::Result<Vec<ThreadRow>> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT id, parent_id, COALESCE(title, ''), COALESCE(state, ''), COALESCE(report, '') FROM threads
+             WHERE {filter} ORDER BY created_at DESC, id DESC LIMIT {limit}"
+        ))?;
+        let rows = q.query_map(params![id as i64], |r| {
+            Ok(ThreadRow { id: r.get::<_, i64>(0)? as u64, parent: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)?, report: r.get(4)? })
+        })?;
+        rows.collect()
+    }
+
+    /// Jobs that were waiting or running when the process stopped: nothing will finish them.
+    pub fn fail_unfinished_threads(&self) -> rusqlite::Result<usize> {
+        self.conn.execute("UPDATE threads SET state = 'failed' WHERE state IN ('queued', 'working')", [])
+    }
+
+    /// What the bot posted in `channel` at or after `since`, oldest first, as one text.
+    pub fn posted_since(&self, channel: u64, since: i64) -> rusqlite::Result<String> {
+        let mut q = self.conn.prepare("SELECT content FROM bot_messages WHERE channel_id = ?1 AND created_at >= ?2 ORDER BY id")?;
+        let rows = q.query_map(params![channel as i64, since], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.join("\n"))
     }
 
     /// `ch` itself, or its parent when it is a kiki thread: where guild and bot name are looked up.

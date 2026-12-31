@@ -1,4 +1,4 @@
-//! send_message, add_reaction, create_poll, create_thread, edit_message, delete_message.
+//! send_message, add_reaction, create_poll, edit_message, delete_message.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -70,17 +70,6 @@ pub(super) fn schemas(attach: bool) -> Vec<Value> {
                 "multi": {"type": "boolean", "description": "allow several answers, default false"},
             }),
             &["channel_id", "question", "answers", "hours"],
-        ),
-        tool(
-            "create_thread",
-            "Start a public thread on a message of this channel and post the first message in it; later ticks of that thread work like any channel. Not available inside a thread.",
-            json!({
-                "channel_id": id("channel id"),
-                "message_id": id("message to start the thread from"),
-                "name": {"type": "string", "description": "1 to 100 chars"},
-                "content": {"type": "string", "description": "first message in the thread"},
-            }),
-            &["channel_id", "message_id", "name", "content"],
         ),
         tool(
             "edit_message",
@@ -212,41 +201,6 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         t.sent = true;
         self.db(|s| s.record_bot_message(id, ch, question, t.now_ms))?;
         Ok(json!({"ok": true, "message_id": id.to_string()}))
-    }
-
-    pub(super) async fn create_thread(&mut self, t: &mut Turn, args: &Value) -> Result<Value> {
-        let ch = Self::check_writable(t, req_id(args, "channel_id")?)?;
-        self.check_channel(ch)?;
-        if self.db(|s| s.thread_parent(ch))?.is_some() {
-            bail!("already in a thread");
-        }
-        let message = req_id(args, "message_id")?;
-        let name = req_str(args, "name")?.trim();
-        if name.is_empty() || name.chars().count() > 100 {
-            bail!("name must be 1-100 characters");
-        }
-        let content = req_str(args, "content")?;
-        if content.trim().is_empty() {
-            bail!("content is empty");
-        }
-        self.check_stale(t, ch)?;
-        if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(ch, t.now) {
-            return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s"}));
-        }
-        let thread = self.discord.create_thread(ch, message, name).await?;
-        self.db(|s| s.add_thread(thread, ch, t.now_ms))?;
-        t.responded = true;
-        let mut ids = Vec::new();
-        for chunk in split_message(content, DISCORD_MAX_CHARS) {
-            if !self.limiter.lock().expect("limiter mutex poisoned").try_acquire(thread, t.now) {
-                return Ok(json!({"error": "rate limited: at most 3 messages per channel per 60s", "thread_id": thread.to_string(), "sent_message_ids": ids}));
-            }
-            let id = self.discord.send(thread, &chunk, None, None).await?;
-            t.sent = true;
-            self.db(|s| s.record_bot_message(id, thread, &chunk, t.now_ms))?;
-            ids.push(id.to_string());
-        }
-        Ok(json!({"ok": true, "thread_id": thread.to_string(), "message_ids": ids}))
     }
 
     fn check_own(&self, ch: u64, message: u64, verb: &str) -> Result<()> {

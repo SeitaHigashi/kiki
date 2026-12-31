@@ -452,6 +452,7 @@ async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
     notify: Arc<Notify>,
     shard: Arc<Mutex<Option<ShardMessenger>>>,
     mut commands: tokio::sync::mpsc::Receiver<slash::Request>,
+    mut reports: tokio::sync::mpsc::UnboundedReceiver<agent::Finished>,
 ) {
     // ponytail: reflection due-check polls every 10 min; fine for a 6h cadence
     const IDLE: Duration = Duration::from_secs(600);
@@ -468,6 +469,9 @@ async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
         while let Ok(r) = commands.try_recv() {
             let v = agent.slash_command(r.channel, r.user_id, &r.user, r.tool, r.args, unix_ms()).await;
             let _ = r.reply.send(v);
+        }
+        while let Ok(f) = reports.try_recv() {
+            report(&mut agent, &f).await;
         }
         let (now, now_ms) = (Instant::now(), unix_ms());
         let wakes = agent.wake_times().unwrap_or_default();
@@ -494,6 +498,9 @@ async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
                 let mine: Vec<_> = schedules.iter().filter(|s| s.channel_id == ch).cloned().collect();
                 let result = if !mine.is_empty() {
                     Some(agent.scheduled_tick(ch, &mine, Instant::now(), unix_ms()).await)
+                // a thread with a job: the job reads what is written there
+                } else if agent.store.lock().unwrap().thread(ch).ok().flatten().is_some_and(|r| r.busy()) {
+                    None
                 } else if unread > 0 || wake_due {
                     Some(agent.tick(ch, Instant::now(), unix_ms()).await)
                 } else {
@@ -533,6 +540,7 @@ async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
         status(&idle);
         tokio::select! {
             _ = notify.notified() => {}
+            Some(f) = reports.recv() => report(&mut agent, &f).await,
             Some(r) = commands.recv() => {
                 let v = agent.slash_command(r.channel, r.user_id, &r.user, r.tool, r.args, unix_ms()).await;
                 let _ = r.reply.send(v);
@@ -540,6 +548,37 @@ async fn run_ticks<L: Llm + 'static, D: DiscordOut>(
             _ = tokio::time::sleep_until(next.into()) => {}
         }
     }
+}
+
+/// Main tells the channel what a finished thread reported.
+async fn report<L: Llm + 'static, D: DiscordOut>(agent: &mut Agent<L, D>, f: &agent::Finished) {
+    match agent.report_turn(f, unix_ms()).await {
+        Ok(o) => tracing::info!(channel = f.parent, end = ?o.end, "thread report delivered"),
+        Err(e) => tracing::error!(channel = f.parent, error = %e, "thread report failed"),
+    }
+}
+
+/// Runs thread jobs one at a time (the LLM is shared), next to the ticks.
+async fn run_jobs<L: Llm + 'static, D: DiscordOut>(
+    mut agent: Agent<L, D>,
+    mut jobs: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    reports: tokio::sync::mpsc::UnboundedSender<agent::Finished>,
+) {
+    while let Some(thread) = jobs.recv().await {
+        match agent.thread_job(thread, unix_ms()).await {
+            Ok(Some(f)) => {
+                let _ = reports.send(f);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(thread, error = %e, "thread job failed"),
+        }
+    }
+}
+
+/// THREAD_HEAVY_AT: work calls in one turn from which main is told to use a thread.
+fn heavy_at_from_env() -> Result<usize> {
+    let v = env_or("THREAD_HEAVY_AT", &agent::HEAVY_AT.to_string());
+    v.parse().with_context(|| format!("THREAD_HEAVY_AT must be a number, got {v}"))
 }
 
 /// Comma-separated channel ids from env `key` (empty when unset).
@@ -618,7 +657,16 @@ async fn run_bot() -> Result<()> {
     agent.sandbox = sandbox;
     agent.code_mode = code_mode_from_env();
     agent.log_channels = log_channels;
-    tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx));
+    let stopped = agent.store.lock().unwrap().fail_unfinished_threads()?;
+    if stopped > 0 {
+        tracing::warn!(stopped, "thread jobs lost in the last stop are marked failed");
+    }
+    let (job_tx, job_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();
+    agent.jobs = Some(job_tx);
+    agent.heavy_at = heavy_at_from_env()?;
+    tokio::spawn(run_jobs(agent.fork(), job_rx, report_tx));
+    tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx, report_rx));
     client.start().await?;
     Ok(())
 }
@@ -844,6 +892,8 @@ async fn dry_run(path: &str) -> Result<()> {
     };
     agent.sandbox = sandbox_from_env(ws.clone()).await.map(Arc::new);
     agent.code_mode = code_mode_from_env();
+    let (job_tx, _jobs) = tokio::sync::mpsc::unbounded_channel();
+    agent.jobs = Some(job_tx);
     let started = Instant::now();
     let o = agent.tick(target, Instant::now(), now_ms).await?;
     println!("end: {:?} ({:.1}s)", o.end, started.elapsed().as_secs_f64());
