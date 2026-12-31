@@ -12,6 +12,7 @@ mod write;
 
 pub use sandbox::{Sandbox, SandboxConfig, PROMPT as SANDBOX_PROMPT};
 pub use web::Web;
+pub use threads::offer_llm;
 pub use read::{take_unread, CONTEXT_MAX_AGE_MS};
 
 use anyhow::{anyhow, bail, Result};
