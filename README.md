@@ -21,7 +21,7 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      `Gateway closed 4014: Disallowed intent(s)`.
    - Copy the token.
    - Invite the bot (OAuth2 URL Generator, scopes `bot` and `applications.commands`) with these permissions: View
-     Channels, Send Messages, Read Message History, Add Reactions, Embed Links, and for `create_thread`
+     Channels, Send Messages, Read Message History, Add Reactions, Embed Links, and for `start_thread`
      Create Public Threads and Send Messages in Threads. For voice calls also Connect and Speak.
 2. **Configure.** `cp .env.example .env`, then `chmod 600 .env` and fill in:
    - `DISCORD_TOKEN`
@@ -42,6 +42,8 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      no DST). Used for the current time shown to the model and for schedule times.
    - `BRAVE_API_KEY` (optional): Brave Search API key. Enables the `web_search` tool;
      without it only `web_fetch` is offered.
+   - `THREAD_HEAVY_AT` (optional, default `4`): the number of web, file or command calls in one turn from
+     which the bot is told to hand the job to a thread. A guideline: no call is refused.
    - `CODE_MODE` (optional, default `0`): `1` turns on code mode. The model calls `send_message`,
      `add_reaction` and the other tools as functions from a `run_code` JavaScript program (embedded
      QuickJS); only `ignore` and `done` stay direct. Voice calls use it too (only `run_code` is direct there). A program that takes more than about 5 s answers with a status first and delivers its result later.
@@ -51,6 +53,13 @@ Spec, history and backlog are in `docs/PLAN.md`. Development rules are in `CLAUD
      `SANDBOX_NET_ALLOW` (default empty = no network) lists HTTPS hosts `run_command` may reach.
    - `VOICE_USERS`, `VOICE_API_KEY` (optional): voice calls; see "Voice calls" below.
 3. **Get a dev shell.** `nix develop`, or run `direnv allow` once. Requires that `.env` exists.
+
+## Heavy work goes to threads
+
+In a server channel, the bot answers light requests itself and hands heavy ones to a Discord thread (`start_thread`).
+The job runs there next to the channel's chat, one job at a time, and posts its result in the thread. When it
+finishes, the channel's chat receives the report and tells the channel in a line or two. `message_thread` and
+`read_thread` follow a thread up. A restart marks unfinished jobs as failed. DMs have no threads.
 
 ## Run
 

@@ -6,6 +6,7 @@ mod memory;
 mod read;
 mod sandbox;
 mod schedule;
+mod threads;
 mod web;
 mod write;
 
@@ -18,6 +19,12 @@ use serde_json::{json, Value};
 
 use super::{Agent, DiscordOut, Embed, Mode, Turn, SYSTEM_NOTICE_COLOR, SYSTEM_NOTICE_HEADER};
 use gotoku::Llm;
+
+/// Looking things up and working in the workspace: what makes a turn heavy, and what owes the channel a post.
+const WORK: [&str; 6] = ["web_search", "web_fetch", "list_files", "read_file", "write_file", "run_command"];
+
+/// The tools only a chat that can hand work out gets.
+pub const THREAD_TOOLS: [&str; 3] = ["start_thread", "message_thread", "read_thread"];
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
@@ -35,11 +42,11 @@ fn id(d: &str) -> Value {
 }
 
 /// In a call the reply is spoken, the words come without `read_chat`, and spoken words are no messages one could react to.
-const NOT_IN_A_CALL: [&str; 8] = ["read_chat", "add_reaction", "create_thread", "edit_message", "delete_message", "ignore", "sleep", "done"];
+const NOT_IN_A_CALL: [&str; 10] = ["read_chat", "add_reaction", "start_thread", "message_thread", "read_thread", "edit_message", "delete_message", "ignore", "sleep", "done"];
 
 pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) -> Vec<Value> {
     match mode {
-        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(sandbox.is_some()), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
+        Mode::Tick => [read::schemas(), web::schemas(web), sandbox::schemas(sandbox), write::schemas(sandbox.is_some()), threads::schemas(), control::schemas(), schedule::schemas(), memory::schemas(), vec![control::done_schema(mode)]].concat(),
         Mode::Voice => {
             let mut v = tool_schemas(Mode::Tick, web, sandbox);
             v.retain(|s| !NOT_IN_A_CALL.iter().any(|n| s["function"]["name"] == *n));
@@ -51,7 +58,7 @@ pub fn tool_schemas(mode: Mode, web: Option<&Web>, sandbox: Option<&Sandbox>) ->
 
 /// Tools that write to the turn's channel only.
 pub fn writes_to_channel(name: &str) -> bool {
-    matches!(name, "send_message" | "add_reaction" | "create_poll" | "create_thread" | "edit_message" | "delete_message")
+    matches!(name, "send_message" | "add_reaction" | "create_poll" | "start_thread" | "edit_message" | "delete_message")
 }
 
 /// Code mode: no `read_chat` (new messages are handed over by themselves), and no `channel_id` to
@@ -105,7 +112,7 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             bail!("invalid arguments: expected a JSON object");
         }
 
-        if matches!(name, "web_search" | "web_fetch" | "list_files" | "read_file" | "write_file" | "run_command") {
+        if WORK.contains(&name) {
             t.researched = true;
         }
         match name {
@@ -122,7 +129,9 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             "send_message" => self.send_message(t, &args).await,
             "add_reaction" => self.add_reaction(t, &args).await,
             "create_poll" => self.create_poll(t, &args).await,
-            "create_thread" => self.create_thread(t, &args).await,
+            "start_thread" => self.start_thread(t, &args).await,
+            "message_thread" => self.message_thread(t, &args).await,
+            "read_thread" => self.read_thread(t, &args).await,
             "edit_message" => self.edit_message(t, &args).await,
             "delete_message" => self.delete_message(t, &args).await,
             "ignore" => self.ignore(t, &args).await,
@@ -138,6 +147,18 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             "done" => self.done(t, &args).await,
             _ => unreachable!("every schema name is matched above"),
         }
+        .map(|v| self.weigh(t, name, v))
+    }
+
+    /// Counts the work a tick of the channel's chat does itself, and says once when a thread would be better.
+    /// A guideline: nothing is refused.
+    pub(crate) fn weigh(&self, t: &Turn, name: &str, mut v: Value) -> Value {
+        if WORK.contains(&name) && self.may_hand_over(t) {
+            if let Some(note) = t.work.note(self.heavy_at) {
+                v["note"] = note.into();
+            }
+        }
+        v
     }
 
     /// Code-written confirmation, replying to the turn's request message. Bypasses the

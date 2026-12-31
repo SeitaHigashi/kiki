@@ -24,7 +24,7 @@ const BACKGROUND: &str = "Calls that only read run together; calls that change s
 
 /// Calls that only read: they may run next to each other.
 fn reads(name: &str) -> bool {
-    matches!(name, "web_search" | "web_fetch" | "list_files" | "read_file" | "search_memory" | "list_schedules" | "read_channel" | "read_history" | "read_poll")
+    matches!(name, "web_search" | "web_fetch" | "list_files" | "read_file" | "search_memory" | "list_schedules" | "read_thread" | "read_channel" | "read_history" | "read_poll")
 }
 
 /// Calls that may take long. They work on a copy of the turn, so nothing waits for them.

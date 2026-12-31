@@ -22,6 +22,8 @@ use crate::timing::RateLimiter;
 
 mod background;
 mod patience;
+mod threads;
+pub use threads::{Finished, HEAVY_AT};
 pub use patience::Patience;
 mod tools;
 use tools::{tool_schemas, CONTEXT_MAX_AGE_MS, SANDBOX_PROMPT};
@@ -177,18 +179,20 @@ pub struct Turn {
     /// Changes and deletions the running program has asked for.
     changes: u8,
     deletes: u8,
+    /// Work calls made so far; copies of the turn share the count.
+    work: threads::Workload,
 }
 
 impl Turn {
     pub fn new(mode: Mode, channel: Option<u64>, now: Instant, now_ms: i64) -> Self {
         Self { mode, channel, now, now_ms, ended: false, may_wait: false, stale_refused: HashSet::new(),
-               mentioned: false, request: None, responded: false, sent: false, must_post: false, researched: false, search_limited: false, end_refused: false, code: false, changes: 0, deletes: 0 }
+               mentioned: false, request: None, responded: false, sent: false, must_post: false, researched: false, search_limited: false, end_refused: false, code: false, changes: 0, deletes: 0, work: Default::default() }
     }
 
     /// Counts a call against the program's limits; returns why it may not run.
     fn over_limit(&mut self, tool: &str) -> Option<&'static str> {
         let delete = matches!(tool, "delete_memory" | "delete_message");
-        if !delete && !matches!(tool, "save_memory" | "update_memory" | "edit_message" | "schedule" | "cancel_schedule" | "create_poll" | "create_thread" | "write_file") {
+        if !delete && !matches!(tool, "save_memory" | "update_memory" | "edit_message" | "schedule" | "cancel_schedule" | "create_poll" | "start_thread" | "message_thread" | "write_file") {
             return None;
         }
         if delete && self.deletes >= PROGRAM_DELETES {
@@ -254,16 +258,20 @@ pub struct Agent<L, D> {
     pub log_channels: Vec<u64>,
     /// Ticks and voice calls use code mode (CODE_MODE): tools are functions inside run_code. Off by default.
     pub code_mode: bool,
+    /// Where new thread jobs go (the thread's id); None hides the thread tools.
+    pub jobs: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Work calls in one turn from which main is told to use a thread (THREAD_HEAVY_AT).
+    pub heavy_at: usize,
     limiter: Arc<Mutex<RateLimiter>>,
 }
 
 impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, limiter: Arc::default() }
+        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, limiter: Arc::default() }
     }
 
     /// Another handle on the same agent, for a call that runs on its own.
-    fn fork(&self) -> Self {
+    pub fn fork(&self) -> Self {
         Self {
             llm: Arc::clone(&self.llm),
             discord: Arc::clone(&self.discord),
@@ -276,12 +284,17 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             max_steps: self.max_steps,
             tz_offset_h: self.tz_offset_h,
             code_mode: self.code_mode,
+            jobs: self.jobs.clone(),
+            heavy_at: self.heavy_at,
         }
     }
 
     /// Prompt for one tick. Rebuilt from the DB every time (Ralph-style: no carried context).
     fn system_prompt(&self, channel: u64) -> Result<String> {
         let mut p = self.prompt_on(SYSTEM_PROMPT, channel)?;
+        if self.jobs.is_some() && self.db(|s| s.thread_parent(channel))?.is_none() {
+            p.push_str(&threads::main_prompt(self.heavy_at));
+        }
         if self.code_mode {
             p.push_str(CODE_PROMPT);
         }
@@ -344,9 +357,10 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         let mut t = Turn::new(Mode::Tick, Some(channel), now, now_ms);
         let chat = self.initial_chat(&mut t).await?;
         let user = format!(
-            "New turn for channel {channel}. Current time: {}.{}\n{chat}\nDecide: reply, react, or ignore.",
+            "New turn for channel {channel}. Current time: {}.{}{}\n{chat}\nDecide: reply, react, or ignore.",
             fmt_local(now_ms, self.tz_offset_h),
-            self.memory_hint(channel, now_ms)?
+            self.memory_hint(channel, now_ms)?,
+            self.thread_list(channel)?
         );
         let system = self.system_prompt(channel)?;
         self.run_loop(t, system, user).await
@@ -502,6 +516,14 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
         let log = t.channel.and_then(|ch| Some((ch, self.log_channel_for(ch)?)));
         t.code = self.code_mode && t.mode != Mode::Reflection;
         let mut schemas = tool_schemas(t.mode, self.web.as_ref(), self.sandbox.as_deref());
+        // threads never start threads
+        let main = match t.channel {
+            Some(ch) => self.jobs.is_some() && self.db(|s| s.thread_parent(ch))?.is_none(),
+            None => false,
+        };
+        if !main {
+            schemas.retain(|s| !tools::THREAD_TOOLS.iter().any(|n| s["function"]["name"] == *n));
+        }
         if t.code {
             tools::for_code_mode(&mut schemas);
         }
@@ -547,7 +569,11 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     /// Pending `sleep` wake times (channel, unix ms) over the allowed channels.
     pub fn wake_times(&self) -> Result<Vec<(u64, i64)>> {
         let mut out = Vec::new();
+        let mut channels = self.allowed.clone();
         for &ch in &self.allowed {
+            channels.extend(self.db(|s| s.threads_of(ch, 100))?.iter().map(|r| r.id));
+        }
+        for ch in channels {
             if let Some(w) = self.db(|s| s.get_kv(&format!("next_wake_at:{ch}")))?.and_then(|v| v.parse().ok()) {
                 out.push((ch, w));
             }
@@ -1350,34 +1376,79 @@ mod dispatch_tests {
         assert!(err(&run(&mut a, &mut t, "read_poll", r#"{"channel_id":99,"message_id":7}"#).await).contains("not allowed"));
     }
 
+    fn jobs(a: &mut Agent<ScriptedLlm, FakeDiscord>) -> tokio::sync::mpsc::UnboundedReceiver<u64> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        a.jobs = Some(tx);
+        rx
+    }
+
     #[tokio::test]
-    async fn create_thread_creates_records_and_posts_inside() {
+    async fn start_thread_queues_a_job_with_its_task() {
         let mut a = agent(vec![]);
+        let mut rx = jobs(&mut a);
         let mut t = turn(Mode::Tick);
-        let args = r#"{"channel_id":10,"message_id":"5","name":"deep dive","content":"hello thread"}"#;
-        let v = run(&mut a, &mut t, "create_thread", args).await;
-        assert_eq!((v["ok"].clone(), v["thread_id"].clone()), (json!(true), json!("7777")));
-        let calls = a.discord.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0], Call::Thread { channel: 10, message: 5, name: "deep dive".into() });
-        assert_eq!(calls[1], Call::Send { channel: 7777, content: "hello thread".into(), reply_to: None, embed: None });
+        let args = r#"{"channel_id":10,"message_id":"5","title":"deep dive","task":"compare three NAS"}"#;
+        let v = run(&mut a, &mut t, "start_thread", args).await;
+        assert_eq!((v["ok"].clone(), v["id"].clone()), (json!(true), json!("7777")));
+        assert_eq!(*a.discord.calls.lock().unwrap(), [Call::Thread { channel: 10, message: 5, name: "deep dive".into() }]);
+        assert_eq!(rx.try_recv(), Ok(7777));
         let s = a.store.lock().unwrap();
-        assert_eq!(s.thread_parent(7777).unwrap(), Some(10));
-        assert_eq!(s.recent_bot_messages(5).unwrap(), vec![(1002, 7777, "hello thread".to_string())]);
+        assert_eq!((s.thread_parent(7777).unwrap(), s.thread(7777).unwrap().unwrap().state.as_str()), (Some(10), "queued"));
+        assert_eq!(s.unread(Some(7777), 5).unwrap()[0].content, "[from main] compare three NAS");
         assert!(t.responded && t.sent);
     }
 
     #[tokio::test]
-    async fn create_thread_rejects_nesting_and_bad_names() {
+    async fn start_thread_rejects_nesting_and_bad_titles() {
         let mut a = agent(vec![]);
+        let _rx = jobs(&mut a);
         let mut t = turn(Mode::Tick);
-        let mk = |name: &str| json!({"channel_id": 10, "message_id": 5, "name": name, "content": "x"}).to_string();
+        let mk = |title: &str| json!({"channel_id": 10, "message_id": 5, "title": title, "task": "x"}).to_string();
         for bad in ["", "  ", &"n".repeat(101)] {
-            assert!(err(&run(&mut a, &mut t, "create_thread", &mk(bad)).await).contains("1-100"));
+            assert!(err(&run(&mut a, &mut t, "start_thread", &mk(bad)).await).contains("1-100"));
         }
         a.store.lock().unwrap().add_thread(10, 20, 0).unwrap(); // pretend 10 is itself a thread
-        assert!(err(&run(&mut a, &mut t, "create_thread", &mk("ok")).await).contains("already in a thread"));
+        assert!(err(&run(&mut a, &mut t, "start_thread", &mk("ok")).await).contains("already in a thread"));
         assert!(a.discord.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_reports_to_main() {
+        let mut a = agent(vec![
+            reply(vec![call("send_message", json!({"channel_id": "7777", "content": "the second one is best"}))]),
+            reply(vec![call("done", json!({"idle_thought": "x"}))]),
+        ]);
+        let mut rx = jobs(&mut a);
+        let mut t = turn(Mode::Tick);
+        run(&mut a, &mut t, "start_thread", r#"{"channel_id":10,"message_id":5,"title":"NAS","task":"compare"}"#).await;
+        let done = a.thread_job(rx.try_recv().unwrap(), NOW_MS).await.unwrap().unwrap();
+        assert_eq!(done.parent, 10);
+        assert!(done.note.contains("finished: Done") && done.note.contains("the second one is best"), "{}", done.note);
+        let row = a.store.lock().unwrap().thread(7777).unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.report.as_str()), ("done", "the second one is best"));
+        // ran once only, and a message to it queues it again
+        assert_eq!(a.thread_job(7777, NOW_MS).await.unwrap(), None);
+        let mut t = turn(Mode::Tick);
+        assert_eq!(run(&mut a, &mut t, "message_thread", r#"{"id":"7777","text":"and the price?"}"#).await["ok"], true);
+        assert_eq!(rx.try_recv(), Ok(7777));
+        assert_eq!(run(&mut a, &mut t, "read_thread", r#"{"id":"7777"}"#).await["state"], "queued");
+        assert!(err(&run(&mut a, &mut t, "read_thread", r#"{"id":"8"}"#).await).contains("no thread"));
+    }
+
+    #[tokio::test]
+    async fn the_fourth_work_call_is_noted_and_not_refused() {
+        let mut a = agent(vec![]);
+        let _rx = jobs(&mut a);
+        a.store.lock().unwrap().set_kv("guild:10", "1").unwrap();
+        let mut t = turn(Mode::Tick);
+        for n in 1..=5 {
+            let v = a.weigh(&t, "web_fetch", json!({"text": "page"}));
+            assert_eq!((v["note"].is_string(), v["text"].clone()), (n == 4, json!("page")), "{n}");
+        }
+        // a scheduled turn is not nudged
+        t = turn(Mode::Tick);
+        t.must_post = true;
+        assert!((0..5).all(|_| a.weigh(&t, "web_fetch", json!({}))["note"].is_null()));
     }
 
     #[tokio::test]
@@ -2432,7 +2503,7 @@ mod voice_tests {
     fn a_call_has_the_tools_of_a_tick_that_make_sense_out_loud() {
         let names = |m| tool_schemas(m, None, None).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let (tick, voice) = (names(Mode::Tick), names(Mode::Voice));
-        assert_eq!(tick.len(), voice.len() + 8);
+        assert_eq!(tick.len(), voice.len() + 10);
         assert!(["send_message", "schedule", "search_memory"].iter().all(|n| voice.iter().any(|v| v == n)));
         assert!(!voice.iter().any(|v| v == "read_chat" || v == "done"));
     }

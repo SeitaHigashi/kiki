@@ -11,7 +11,7 @@ This section summarises the system as it runs today. The sections after it are t
   - `send_message`: 2000-char split with code fences kept balanced; optional embed; with the sandbox on, optional `attach_path` (workspace text file, ≤64 KiB, content ≤2000 chars, no embed).
   - `add_reaction`, `ignore`, `sleep`, `done`.
   - `create_poll`, `read_poll`: native Discord polls (2-10 answers, 1-768 h, optional multi-select); read back votes and whether it closed.
-  - `create_thread`: public thread on a message of the current (non-thread) channel plus its first message; threads kiki created are allowed channels (see the threads revision).
+  - `start_thread`, `message_thread`, `read_thread`: heavy work runs as a job in a Discord thread and reports back (see the 2026-12-31 revision); threads kiki created are allowed channels.
   - `edit_message`, `delete_message`: edit or delete the bot's own messages in the current channel (see the 2026-12-07 revision).
   - `schedule`, `list_schedules`, `cancel_schedule`: persistent per-channel schedules (see below).
   - `update_notes`: reflection only.
@@ -423,3 +423,16 @@ Checked by test with fake tools; not tried on a real model.
 
 Seita: say nothing while looking something up, unless it looks like minutes. Both code prompts say so, and the
 spoken filler 「ちょっと調べるね。」 is gone. Not tried on a real model or call.
+
+## Revision 2026-12-31: main and sub-threads
+
+Asked by Seita, after irori-agent's Main and threads. `create_thread` is replaced by `start_thread(message_id, title, task)`,
+`message_thread` and `read_thread`. All of it is in kiki: gotoku stays the agent loop (Seita).
+
+- The task is stored as a `[from main]` message of the thread. A job (30 steps, must post) runs on its own agent,
+  one at a time, next to the ticks; ticks leave a thread with a waiting or running job alone.
+- When it ends, its posts are its report, and main gets it in a report turn that must post in the channel.
+- "Heavy" is 4 or more web, file or command calls (`THREAD_HEAVY_AT`). A guideline: the prompt says so and the
+  4th call's result carries one note; nothing is refused. Threads, DMs, voice calls and scheduled turns get neither.
+- `sleep` inside a thread now wakes (`wake_times` covers kiki's threads).
+- Not tried on the real LLM or live Discord: dry-run all fixtures and watch for threads started for light requests.
