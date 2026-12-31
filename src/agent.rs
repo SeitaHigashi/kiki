@@ -266,12 +266,14 @@ pub struct Agent<L, D> {
     pub thread_models: Vec<String>,
     /// How a thread's own model or effort is run; None: every turn uses `llm`.
     pub thread_llm: Option<ThreadLlm>,
+    /// The effort of a thread that was given none (THREAD_REASONING_EFFORT); None: the channel's.
+    pub thread_effort: Option<String>,
     limiter: Arc<Mutex<RateLimiter>>,
 }
 
 impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
     pub fn new(llm: L, discord: D, store: Arc<Mutex<Store>>, allowed: Vec<u64>) -> Self {
-        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, thread_models: Vec::new(), thread_llm: None, limiter: Arc::default() }
+        Self { llm: Arc::new(llm), discord: Arc::new(discord), store, allowed, max_steps: 15, tz_offset_h: 9, web: None, sandbox: None, log_channels: Vec::new(), code_mode: false, jobs: None, heavy_at: threads::HEAVY_AT, thread_models: Vec::new(), thread_llm: None, thread_effort: None, limiter: Arc::default() }
     }
 
     /// Another handle on the same agent, for a call that runs on its own.
@@ -292,6 +294,7 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             heavy_at: self.heavy_at,
             thread_models: self.thread_models.clone(),
             thread_llm: self.thread_llm.clone(),
+            thread_effort: self.thread_effort.clone(),
         }
     }
 
@@ -1434,6 +1437,14 @@ mod dispatch_tests {
         a.thread_llm(Some(7777)).unwrap();
         let big = Some("big".to_string());
         assert_eq!(*built.lock().unwrap(), [(big.clone(), None), (big, Some("low".to_string()))]);
+        // the default effort is for threads given none, never for the channel
+        a.thread_effort = Some("max".into());
+        a.store.lock().unwrap().add_thread(8888, 10, NOW_MS).unwrap();
+        assert!(a.thread_llm(Some(10)).unwrap().is_none());
+        a.thread_llm(Some(8888)).unwrap();
+        a.thread_llm(Some(7777)).unwrap();
+        let effort: Vec<_> = built.lock().unwrap().iter().skip(2).map(|b| b.1.clone()).collect();
+        assert_eq!(effort, [Some("max".to_string()), Some("low".to_string())]);
     }
 
     #[tokio::test]

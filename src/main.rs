@@ -684,6 +684,7 @@ async fn run_bot() -> Result<()> {
     agent.heavy_at = heavy_at_from_env()?;
     agent.thread_models = thread_models_from_env();
     agent.thread_llm = Some(Arc::new(thread_llm));
+    agent.thread_effort = Some(env_or("THREAD_REASONING_EFFORT", "")).filter(|e| !e.is_empty());
     tokio::spawn(run_jobs(agent.fork(), job_rx, report_tx));
     tokio::spawn(run_ticks(agent, debouncer, notify, shard, cmd_rx, report_rx));
     client.start().await?;
