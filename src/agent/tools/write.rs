@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{id, opt_id, req_id, req_str, tool};
 use crate::agent::{Agent, DiscordOut, Embed, Turn};
+use crate::render::{self, take_tables, Table};
 use gotoku::Llm;
 use crate::split::split_message;
 
@@ -13,6 +14,21 @@ const DISCORD_MAX_CHARS: usize = 2000;
 const POLL_QUESTION_CHARS: usize = 300;
 const POLL_ANSWER_CHARS: usize = 55;
 
+/// One PNG per table, and their Markdown for copying.
+fn draw(tables: &[Table]) -> Result<Vec<(String, Vec<u8>)>> {
+    // Discord takes 10 attachments; leave room for tables.md and image_svg
+    if tables.len() > 8 {
+        bail!("too many tables");
+    }
+    let mut files = Vec::new();
+    for (i, table) in tables.iter().enumerate() {
+        files.push((format!("table-{}.png", i + 1), render::png(&render::table_svg(table))?));
+    }
+    let raw: Vec<&str> = tables.iter().map(|t| t.markdown.as_str()).collect();
+    files.push(("tables.md".to_string(), raw.join("\n\n").into_bytes()));
+    Ok(files)
+}
+
 pub(super) fn has_attach_path(args: &Value) -> bool {
     args.get("attach_path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty())
 }
@@ -20,11 +36,12 @@ pub(super) fn has_attach_path(args: &Value) -> bool {
 pub(super) fn schemas(attach: bool) -> Vec<Value> {
     let mut send = tool(
             "send_message",
-            "Post a message (markdown, ``` code blocks) in this turn's channel only; you cannot post to other channels. Optionally reply to a message and attach an embed.",
+            "Post a message (markdown, ``` code blocks; tables become images; draw what else Discord cannot show in image_svg) in this turn's channel only; you cannot post to other channels. Optionally reply to a message and attach an embed.",
             json!({
                 "channel_id": id("channel id"),
                 "content": {"type": "string"},
                 "reply_to": id("optional message id to reply to"),
+                "image_svg": {"type": "string", "description": "optional SVG with width and height, attached as a PNG image; for diagrams, charts, formulas, layouts"},
                 "embed": {"type": "object", "properties": {
                     "title": {"type": "string"}, "description": {"type": "string"}, "color": {"type": "integer"}}},
             }),
@@ -79,15 +96,39 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
             None | Some(Value::Null) => None,
             Some(e) => Some(serde_json::from_value(e.clone()).map_err(|e| anyhow!("invalid embed: {e}"))?),
         };
-        if content.trim().is_empty() && embed.is_none() {
+        let svg = args["image_svg"].as_str().filter(|s| !s.trim().is_empty());
+        if content.trim().is_empty() && embed.is_none() && svg.is_none() {
             bail!("content is empty");
+        }
+        if embed.is_some() && (svg.is_some() || !take_tables(content).1.is_empty()) {
+            bail!("an embed cannot go with a table or image_svg");
         }
         if has_attach_path(args) && (embed.is_some() || content.chars().count() > DISCORD_MAX_CHARS) {
             bail!("with attach_path, content must be at most {DISCORD_MAX_CHARS} characters and no embed");
         }
         self.check_stale(t, ch)?;
+        let mut files = Vec::new();
         let attach = self.read_attachment(args).await?;
-        let mut chunks = if attach.is_some() { vec![content.to_string()] } else { split_message(content, DISCORD_MAX_CHARS) };
+        let attached = attach.is_some();
+        if let Some((name, data)) = attach {
+            files.push((name, data.into_bytes()));
+        }
+        // a table that cannot be drawn is sent as the text it was
+        let (text, tables) = take_tables(content);
+        let mut text = if attached { content.to_string() } else { text };
+        if !attached && !tables.is_empty() {
+            match draw(&tables) {
+                Ok(drawn) => files.extend(drawn),
+                Err(e) => {
+                    tracing::warn!(error = %e, "table not drawn");
+                    text = content.to_string();
+                }
+            }
+        }
+        if let Some(svg) = svg {
+            files.push(("image.png".to_string(), render::png(svg)?));
+        }
+        let mut chunks = if attached { vec![text] } else { split_message(&text, DISCORD_MAX_CHARS) };
         if chunks.is_empty() {
             chunks.push(String::new());
         }
@@ -100,16 +141,19 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
                     "sent_message_ids": ids,
                 }));
             }
-            let id = if let Some((name, data)) = &attach {
-                self.discord.send_file(ch, chunk, name, data).await?
+            let reply = if i == 0 { reply_to } else { None };
+            let id = if i == last && !files.is_empty() {
+                // attachments go with the last chunk, which then has no embed
+                self.discord.send_files(ch, chunk, reply, &files).await?
             } else {
-                let reply = if i == 0 { reply_to } else { None };
                 let emb = if i == last { embed.as_ref() } else { None };
                 self.discord.send(ch, chunk, reply, emb).await?
             };
             t.responded = true;
             t.sent = true;
-            self.db(|s| s.record_bot_message(id, ch, chunk, t.now_ms))?;
+            // remember the tables themselves, not their placeholders
+            let said = if i == last && !attached { tables.iter().fold(chunk.clone(), |s, t| s + "\n" + &t.markdown) } else { chunk.clone() };
+            self.db(|s| s.record_bot_message(id, ch, &said, t.now_ms))?;
             ids.push(id.to_string());
         }
         Ok(json!({"ok": true, "message_ids": ids}))

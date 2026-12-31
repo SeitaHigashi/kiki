@@ -1,4 +1,5 @@
 mod agent;
+mod render;
 mod slash;
 mod split;
 mod store;
@@ -442,8 +443,11 @@ impl DiscordOut for SerenityOut {
         Ok(msgs)
     }
 
-    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
-        let b = CreateMessage::new().content(content).add_file(CreateAttachment::bytes(data.as_bytes(), filename));
+    async fn send_files(&self, channel: u64, content: &str, reply_to: Option<u64>, files: &[(String, Vec<u8>)]) -> Result<u64> {
+        let mut b = CreateMessage::new().content(content).add_files(files.iter().map(|(name, data)| CreateAttachment::bytes(data.as_slice(), name.as_str())));
+        if let Some(r) = reply_to {
+            b = b.reference_message((ChannelId::new(channel), MessageId::new(r)));
+        }
         Ok(ChannelId::new(channel).send_message(&self.http, b).await?.id.get())
     }
 }
@@ -800,8 +804,9 @@ impl DiscordOut for LogOut {
         tracing::info!(channel, ?before, limit, "[dry-run] read_history (empty)");
         Ok(vec![])
     }
-    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
-        tracing::info!(channel, content, filename, bytes = data.len(), "[dry-run] send_file");
+    async fn send_files(&self, channel: u64, content: &str, reply_to: Option<u64>, files: &[(String, Vec<u8>)]) -> Result<u64> {
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        tracing::info!(channel, ?reply_to, content, ?names, "[dry-run] send_files");
         Ok(9_000 + self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 }

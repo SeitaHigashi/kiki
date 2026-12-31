@@ -135,8 +135,8 @@ pub trait DiscordOut: Send + Sync + 'static {
     /// Starts a public thread on `message`; returns the thread (channel) id.
     async fn create_thread(&self, channel: u64, message: u64, name: &str) -> Result<u64>;
     async fn history(&self, channel: u64, before: Option<u64>, limit: u8) -> Result<Vec<Msg>>;
-    /// Posts `content` with one text attachment named `filename`.
-    async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64>;
+    /// Posts `content` with attachments, as (filename, bytes).
+    async fn send_files(&self, channel: u64, content: &str, reply_to: Option<u64>, files: &[(String, Vec<u8>)]) -> Result<u64>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -512,7 +512,7 @@ impl<L: Llm + 'static, D: DiscordOut + 'static> Agent<L, D> {
 
     async fn post_context(&self, ch: u64, log: u64, now_ms: i64, system: &str, user: &str) {
         let data = format!("# system\n\n{system}\n\n# user\n\n{user}\n");
-        if let Err(e) = self.discord.send_file(log, &format!("<#{ch}> turn start: initial context"), &format!("context-{ch}-{now_ms}.md"), &data).await {
+        if let Err(e) = self.discord.send_files(log, &format!("<#{ch}> turn start: initial context"), None, &[(format!("context-{ch}-{now_ms}.md"), data.into_bytes())]).await {
             tracing::warn!(error = %e, "posting initial context failed");
         }
     }
@@ -957,9 +957,11 @@ pub(crate) mod fakes {
             }
             Ok(vec![])
         }
-        async fn send_file(&self, channel: u64, content: &str, filename: &str, data: &str) -> Result<u64> {
+        async fn send_files(&self, channel: u64, content: &str, _reply_to: Option<u64>, files: &[(String, Vec<u8>)]) -> Result<u64> {
             let mut calls = self.calls.lock().unwrap();
-            calls.push(Call::File { channel, content: content.into(), filename: filename.into(), data: data.into() });
+            for (filename, data) in files {
+                calls.push(Call::File { channel, content: content.into(), filename: filename.clone(), data: String::from_utf8_lossy(data).into_owned() });
+            }
             Ok(1000 + calls.len() as u64)
         }
     }
@@ -1307,6 +1309,20 @@ mod dispatch_tests {
         let embed = Embed { title: Some("T".into()), description: None, color: Some(255) };
         assert!(matches!(&s[0], Call::Send { reply_to: Some(1), embed: None, content, .. } if content.len() == 2000));
         assert!(matches!(&s[1], Call::Send { reply_to: None, embed: Some(e), content, .. } if content.len() == 500 && *e == embed));
+    }
+
+    #[tokio::test]
+    async fn send_message_draws_tables_and_svg() {
+        let mut a = agent(vec![]);
+        let mut t = turn(Mode::Tick);
+        let args = json!({"channel_id": "10", "content": "比較\n|a|b|\n|-|-|\n|1|2|", "image_svg": r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#});
+        assert_eq!(run(&mut a, &mut t, "send_message", &args.to_string()).await["ok"], true);
+        let calls = a.discord.calls.lock().unwrap();
+        let files: Vec<_> = calls.iter().filter_map(|c| match c {
+            Call::File { content, filename, .. } => Some((content.as_str(), filename.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(files, [("比較\n（表1）", "table-1.png"), ("比較\n（表1）", "tables.md"), ("比較\n（表1）", "image.png")]);
     }
 
     #[tokio::test]
